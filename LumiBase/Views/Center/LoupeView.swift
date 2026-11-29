@@ -1434,36 +1434,17 @@ public struct LoupeView: View {
         .onChange(of: appState.primarySelectedAsset?.xmp.thumbnailDevelopCacheIdentity) { _, _ in
             appState.previewSharpness.clear()
         }
-        .task(id: "\(appState.primarySelectedAssetID ?? "")|\(appState.primarySelectedAsset?.dateModified.timeIntervalSinceReferenceDate ?? 0)|\(appState.primarySelectedAsset?.fileSize ?? 0)|\(appState.displaySourceRevision)|\(selectedUsesCamera && is100PercentZoom)|\(nativeRAWFallbackIdentity ?? "")|\(selectedUsesCamera)|\(appState.workspaceMode)") {
+        .task(id: selectedLoadTaskID) {
             await loadSelectedImage()
             if let asset = appState.primarySelectedAsset {
                 updateBeforeImage(for: asset)
             }
         }
-        .onChange(of: is100PercentZoom ? inspection.center : nil) { _, _ in
-            if selectedUsesCamera { return }
-            if InspectionFrameLayout.canReuseNativeFrame(isNative: display.native, isROI: display.sourceRect != nil, zoomed: is100PercentZoom) && display.owns(assetID: appState.primarySelectedAssetID) && !isLoading && imageError == nil { return }
-            if !is100PercentZoom && display.owns(assetID: appState.primarySelectedAssetID) { InspectionFrameLayout.leaveNative(display: &display) }
-            InspectionTrace.event(is100PercentZoom ? "state.zoom_onchange_zoomed" : "state.zoom_onchange_fit_render", state: inspection)
-            if let asset = appState.primarySelectedAsset {
-                updateProcessedImage(with: activeXMP(for: asset))
-                if appState.comparisonMode != .off || appState.isBeforeToggled {
-                    updateBeforeImage(for: asset)
-                }
-            }
+        .onChange(of: inspectionCenterWatchValue) { _, _ in
+            handleInspectionCenterChange()
         }
         .onDisappear {
-            libraryJPEGROITask?.cancel()
-            LibraryJPEGROICache.shared.cancel(clear: true)
-            cameraNeighborTask?.cancel()
-            inspection.end()
-            _ = loadRevision.next()
-            _ = renderRevision.next()
-            LiveDevelopPreviewEngine.shared.cancelPending()
-            idleFullRenderTask?.cancel()
-            beforeRenderTask?.cancel()
-            finishCurrentROIForeground()
-            Task { await PreviewPreloader.shared.cancelForegroundSelection() }
+            handleLoupeDisappear()
         }
         .onChange(of: appState.comparisonMode) { _, _ in
             if let asset = appState.primarySelectedAsset {
@@ -1476,22 +1457,10 @@ public struct LoupeView: View {
             }
         }
         .onChange(of: appState.liveDevelopXMP) { _, newXMP in
-            DispatchQueue.main.async {
-                let latest = InspectionCachedROIPublication.resolveDeferredDevelopUpdate(captured: newXMP) {
-                    guard let asset = appState.primarySelectedAsset else { return nil }
-                    return activeXMP(for: asset)
-                }
-                updateProcessedImage(with: latest)
-            }
+            handleDevelopXMPChange(newXMP)
         }
         .onChange(of: appState.primarySelectedAsset?.xmp) { _, newXMP in
-            DispatchQueue.main.async {
-                let latest = InspectionCachedROIPublication.resolveDeferredDevelopUpdate(captured: newXMP) {
-                    guard let asset = appState.primarySelectedAsset else { return nil }
-                    return activeXMP(for: asset)
-                }
-                updateProcessedImage(with: latest)
-            }
+            handleDevelopXMPChange(newXMP)
         }
         .onChange(of: appState.activeDevelopTool) { _, _ in
             DispatchQueue.main.async {
@@ -1581,6 +1550,61 @@ public struct LoupeView: View {
     private func finishROIForeground(owner: String) {
         guard let released = roiForeground.finish(owner) else { return }
         Task { await ProcessedROICacheService.shared.foregroundFinished(owner: released) }
+    }
+
+    /// Extracted from the Loupe view body's `.onDisappear` modifier: inlining
+    /// these statements in the modifier chain made the Swift compiler fail
+    /// type-checking with "unable to type-check this expression in
+    /// reasonable time" (Xcode on macOS 26.5 SDK, Release build).
+    private func handleLoupeDisappear() {
+        libraryJPEGROITask?.cancel()
+        LibraryJPEGROICache.shared.cancel(clear: true)
+        cameraNeighborTask?.cancel()
+        inspection.end()
+        _ = loadRevision.next()
+        _ = renderRevision.next()
+        LiveDevelopPreviewEngine.shared.cancelPending()
+        idleFullRenderTask?.cancel()
+        beforeRenderTask?.cancel()
+        finishCurrentROIForeground()
+        Task { await PreviewPreloader.shared.cancelForegroundSelection() }
+    }
+
+    /// Extracted from the view body's `.task(id:)` modifier (same reason as
+    /// `handleLoupeDisappear`): the interpolated identity string is computed
+    /// here so the modifier chain stays cheap for the type checker.
+    private var selectedLoadTaskID: String {
+        "\(appState.primarySelectedAssetID ?? "")|\(appState.primarySelectedAsset?.dateModified.timeIntervalSinceReferenceDate ?? 0)|\(appState.primarySelectedAsset?.fileSize ?? 0)|\(appState.displaySourceRevision)|\(selectedUsesCamera && is100PercentZoom)|\(nativeRAWFallbackIdentity ?? "")|\(selectedUsesCamera)|\(appState.workspaceMode)"
+    }
+
+    private var inspectionCenterWatchValue: CGPoint? {
+        is100PercentZoom ? inspection.center : nil
+    }
+
+    /// Body of the view's inspection-center `.onChange`, extracted verbatim.
+    private func handleInspectionCenterChange() {
+        if selectedUsesCamera { return }
+        if InspectionFrameLayout.canReuseNativeFrame(isNative: display.native, isROI: display.sourceRect != nil, zoomed: is100PercentZoom) && display.owns(assetID: appState.primarySelectedAssetID) && !isLoading && imageError == nil { return }
+        if !is100PercentZoom && display.owns(assetID: appState.primarySelectedAssetID) { InspectionFrameLayout.leaveNative(display: &display) }
+        InspectionTrace.event(is100PercentZoom ? "state.zoom_onchange_zoomed" : "state.zoom_onchange_fit_render", state: inspection)
+        if let asset = appState.primarySelectedAsset {
+            updateProcessedImage(with: activeXMP(for: asset))
+            if appState.comparisonMode != .off || appState.isBeforeToggled {
+                updateBeforeImage(for: asset)
+            }
+        }
+    }
+
+    /// Shared body of the live-develop / selected-asset XMP `.onChange`
+    /// modifiers, extracted verbatim.
+    private func handleDevelopXMPChange(_ newXMP: XMPMetadata?) {
+        DispatchQueue.main.async {
+            let latest = InspectionCachedROIPublication.resolveDeferredDevelopUpdate(captured: newXMP) {
+                guard let asset = appState.primarySelectedAsset else { return nil }
+                return activeXMP(for: asset)
+            }
+            updateProcessedImage(with: latest)
+        }
     }
 
     private func finishCurrentROIForeground() {
