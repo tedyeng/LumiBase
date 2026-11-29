@@ -80,13 +80,25 @@ public actor ThumbnailLoader {
     private var inFlightTasks: [String: Task<NSImage?, Never>] = [:]
 
     // Dedicated bounded operation queue prevents thread pool starvation and QoS priority inversion.
-    private nonisolated static let decodeOperationQueue: OperationQueue = {
+    nonisolated static let decodeOperationQueue: OperationQueue = {
         let q = OperationQueue()
         q.name = "com.lumibase.thumbnail.decode"
         q.qualityOfService = .userInitiated
         q.maxConcurrentOperationCount = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount))
         return q
     }()
+    /// Loupe proxies must not wait for Filmstrip/Grid admission. Keep both lanes
+    /// bounded; native/full-resolution decoding retains its existing separate route.
+    private nonisolated static let loupeDecodeOperationQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.lumibase.thumbnail.loupe-decode"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
+    private nonisolated static func decodeQueue(for asset: PhotoAsset, maxPixelSize: Int) -> OperationQueue {
+        asset.isRaw && maxPixelSize >= 1600 ? loupeDecodeOperationQueue : decodeOperationQueue
+    }
     private nonisolated static let renderContext = CIContext(options: [.useSoftwareRenderer: false])
 
     /// Returns only an already resident thumbnail; safe for the synchronous selection handoff.
@@ -267,7 +279,7 @@ public actor ThumbnailLoader {
                 }
                 continuation.resume(returning: (op?.isCancelled ?? false) || cancellation.isCancelled ? nil : result)
             }
-            Self.decodeOperationQueue.addOperation(op)
+            Self.decodeQueue(for: asset, maxPixelSize: maxPixelSize).addOperation(op)
           }
         } onCancel: { cancellation.cancel() }
         guard !Task.isCancelled, Self.cameraSourceVersion(for: asset) == versions else { return nil }

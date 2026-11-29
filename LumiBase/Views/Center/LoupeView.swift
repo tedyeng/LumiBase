@@ -444,6 +444,13 @@ struct InspectionSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> Surface { Surface() }
     func updateNSView(_ view: Surface, context: Context) {
         if let previous = view.owner, previous.captureScope != captureScope { view.endCapture() }
+        // A short click on the previous photo must never pair with a press on
+        // the next photo to form a "double click": the system click count is
+        // time/position based and knows nothing about selection changes.
+        if view.presentedAssetID != presentedAssetID {
+            view.resetClickState()
+            view.presentedAssetID = presentedAssetID
+        }
         view.owner = self
     }
     static func dismantleNSView(_ view: Surface, coordinator: ()) {
@@ -452,6 +459,13 @@ struct InspectionSurface: NSViewRepresentable {
     }
     final class Surface: NSView {
         var owner: InspectionSurface?
+        var presentedAssetID: String?
+        /// Drops any in-progress double-click pairing (called when the
+        /// presented photo changes; see updateNSView).
+        func resetClickState() {
+            doubleClickCandidate = false
+            previousShortClick = false
+        }
         var wheel = InspectionWheelGate()
         var lastPoint: CGPoint?
         private var captureMonitor: Any?
@@ -622,6 +636,10 @@ public struct LoupeView: View {
     @State private var displayTicket = UUID()
     @State private var isLoading: Bool = false
     @State private var inspection = InspectionState()
+    /// Click point whose anchor could not be computed yet because the newly
+    /// selected asset's frame geometry was not ready at press time.
+    @State private var pendingAnchorPoint: CGPoint?
+    @State private var pendingAnchorAssetID: String?
     @State private var backingScale: CGFloat = 2
     @State private var roiPrototypeToggle = InspectionROIToggle()
     // Explicit persisted opt-in; never enables Develop RAW ROI implicitly.
@@ -928,16 +946,37 @@ public struct LoupeView: View {
                         InspectionSurface(
                             down: { point, count in
                                 Logger(subsystem: "com.lumibase.inspection", category: "state").debug("intent count=\(count) loading=\(isLoading) nativeFrame=\(display.native) hasFrame=\(display.image != nil) error=\(imageError != nil)")
-                                if count == 2 { inspection.end(); toggleZoom() }
+                                if count == 2 { inspection.end(); resolvePendingAnchor(allowSettled: true); toggleZoom(keepClickAnchor: true) }
                                 else {
                                     // Capture the clicked Fit source location before zooming,
                                     // including the selected asset's resident handoff frame.
+                                    // A fast press right after switching photos can land
+                                    // while the new frame's geometry is still a 1x1
+                                    // placeholder; begin() would anchor against that
+                                    // bogus fit size. Remember the raw point so
+                                    // resolvePendingAnchor() can recompute the center
+                                    // once the real frame arrives.
+                                    if pixels.width > 1 && pixels.height > 1 {
+                                        pendingAnchorPoint = nil
+                                        pendingAnchorAssetID = nil
+                                    } else {
+                                        pendingAnchorPoint = point
+                                        pendingAnchorAssetID = appState.primarySelectedAssetID
+                                    }
                                     inspection.begin(at: point, pixels: pixels, viewport: viewportSize)
                                     InspectionTrace.event("state.held_after_down_callback", state: inspection)
                                 }
                             },
                             drag: { delta in
                                 guard inspection.held, !showingHandoffProxy else { return }
+                                // A drag event can arrive after begin() but before the
+                                // zoomed re-render replaces these closures; the stale
+                                // clampSize is then the fit size, and applyDrag's clamp
+                                // forces the center to (0.5, 0.5) whenever the displayed
+                                // size fits the viewport. Drop drags whose captured
+                                // geometry is smaller than the live zoomed display size.
+                                let zoomedSize = inspection.displaySize(pixels: pixels, viewport: viewportSize, backing: backingScale)
+                                guard clampSize.width >= zoomedSize.width - 1, clampSize.height >= zoomedSize.height - 1 else { return }
                                 inspection.applyDrag(delta: delta, displayed: clampSize, viewport: viewportSize)
                                 // Geometry observer handles drag and double-click ROI invalidation.
                             },
@@ -1426,6 +1465,7 @@ public struct LoupeView: View {
             }
         }
          .onChange(of: display.image.map(ObjectIdentifier.init)) { _, _ in
+            resolvePendingAnchor()
             appState.publishDisplayedBitmap(display.image, assetID: display.assetID,
                 label: display.accurate ? "Developed display bitmap" : (displayIsCamera ? (display.native ? "JPEG • native 100% (not developed RAW)" : "JPEG • camera preview (not RAW clipping)") : "Preview • preparing accurate display"),
                 accurate: display.accurate, allowPreviewHistogram: displayIsCamera && !is100PercentZoom,
@@ -1434,36 +1474,17 @@ public struct LoupeView: View {
         .onChange(of: appState.primarySelectedAsset?.xmp.thumbnailDevelopCacheIdentity) { _, _ in
             appState.previewSharpness.clear()
         }
-        .task(id: "\(appState.primarySelectedAssetID ?? "")|\(appState.primarySelectedAsset?.dateModified.timeIntervalSinceReferenceDate ?? 0)|\(appState.primarySelectedAsset?.fileSize ?? 0)|\(appState.displaySourceRevision)|\(selectedUsesCamera && is100PercentZoom)|\(nativeRAWFallbackIdentity ?? "")|\(selectedUsesCamera)|\(appState.workspaceMode)") {
+        .task(id: selectedLoadTaskID) {
             await loadSelectedImage()
             if let asset = appState.primarySelectedAsset {
                 updateBeforeImage(for: asset)
             }
         }
-        .onChange(of: is100PercentZoom ? inspection.center : nil) { _, _ in
-            if selectedUsesCamera { return }
-            if InspectionFrameLayout.canReuseNativeFrame(isNative: display.native, isROI: display.sourceRect != nil, zoomed: is100PercentZoom) && display.owns(assetID: appState.primarySelectedAssetID) && !isLoading && imageError == nil { return }
-            if !is100PercentZoom && display.owns(assetID: appState.primarySelectedAssetID) { InspectionFrameLayout.leaveNative(display: &display) }
-            InspectionTrace.event(is100PercentZoom ? "state.zoom_onchange_zoomed" : "state.zoom_onchange_fit_render", state: inspection)
-            if let asset = appState.primarySelectedAsset {
-                updateProcessedImage(with: activeXMP(for: asset))
-                if appState.comparisonMode != .off || appState.isBeforeToggled {
-                    updateBeforeImage(for: asset)
-                }
-            }
+        .onChange(of: inspectionCenterWatchValue) { _, _ in
+            handleInspectionCenterChange()
         }
         .onDisappear {
-            libraryJPEGROITask?.cancel()
-            LibraryJPEGROICache.shared.cancel(clear: true)
-            cameraNeighborTask?.cancel()
-            inspection.end()
-            _ = loadRevision.next()
-            _ = renderRevision.next()
-            LiveDevelopPreviewEngine.shared.cancelPending()
-            idleFullRenderTask?.cancel()
-            beforeRenderTask?.cancel()
-            finishCurrentROIForeground()
-            Task { await PreviewPreloader.shared.cancelForegroundSelection() }
+            handleLoupeDisappear()
         }
         .onChange(of: appState.comparisonMode) { _, _ in
             if let asset = appState.primarySelectedAsset {
@@ -1476,22 +1497,10 @@ public struct LoupeView: View {
             }
         }
         .onChange(of: appState.liveDevelopXMP) { _, newXMP in
-            DispatchQueue.main.async {
-                let latest = InspectionCachedROIPublication.resolveDeferredDevelopUpdate(captured: newXMP) {
-                    guard let asset = appState.primarySelectedAsset else { return nil }
-                    return activeXMP(for: asset)
-                }
-                updateProcessedImage(with: latest)
-            }
+            handleDevelopXMPChange(newXMP)
         }
         .onChange(of: appState.primarySelectedAsset?.xmp) { _, newXMP in
-            DispatchQueue.main.async {
-                let latest = InspectionCachedROIPublication.resolveDeferredDevelopUpdate(captured: newXMP) {
-                    guard let asset = appState.primarySelectedAsset else { return nil }
-                    return activeXMP(for: asset)
-                }
-                updateProcessedImage(with: latest)
-            }
+            handleDevelopXMPChange(newXMP)
         }
         .onChange(of: appState.activeDevelopTool) { _, _ in
             DispatchQueue.main.async {
@@ -1518,10 +1527,39 @@ public struct LoupeView: View {
         }
     }
     
-    private func toggleZoom() {
+    /// Recomputes the inspection center from a click that landed before the
+    /// selected asset's frame geometry was ready (see the down handler).
+    /// No-ops until the real frame is presented. `allowSettled` covers the
+    /// double-click toggle path, where the press has already been released
+    /// (held == false) and persistent zoom is about to be toggled on.
+    private func resolvePendingAnchor(allowSettled: Bool = false) {
+        guard let point = pendingAnchorPoint else { return }
+        guard pendingAnchorAssetID == appState.primarySelectedAssetID else {
+            pendingAnchorPoint = nil
+            pendingAnchorAssetID = nil
+            return
+        }
+        guard allowSettled || inspection.held || inspection.persistent else {
+            pendingAnchorPoint = nil
+            pendingAnchorAssetID = nil
+            return
+        }
+        let disp = displayForSelectedAsset
+        guard disp.image != nil, disp.pixels.width > 1, disp.pixels.height > 1,
+              viewportPixels.width > 1, viewportPixels.height > 1 else { return }
+        var anchor = InspectionState()
+        anchor.begin(at: point, pixels: disp.pixels, viewport: viewportPixels)
+        inspection.center = anchor.center
+        pendingAnchorPoint = nil
+        pendingAnchorAssetID = nil
+    }
+
+    private func toggleZoom(keepClickAnchor: Bool = false) {
         guard !inspection.held else { return }
         inspection.persistent.toggle()
-        if inspection.persistent { inspection.center = CGPoint(x: 0.5, y: 0.5) }
+        // Mouse toggles keep the center that the press's begin() anchored at
+        // the click point; only position-less toggles (keyboard Z) recenter.
+        if inspection.persistent && !keepClickAnchor { inspection.center = CGPoint(x: 0.5, y: 0.5) }
         if (appState.comparisonMode != .off || appState.isBeforeToggled), let asset = appState.primarySelectedAsset {
             updateBeforeImage(for: asset)
         }
@@ -1581,6 +1619,61 @@ public struct LoupeView: View {
     private func finishROIForeground(owner: String) {
         guard let released = roiForeground.finish(owner) else { return }
         Task { await ProcessedROICacheService.shared.foregroundFinished(owner: released) }
+    }
+
+    /// Extracted from the Loupe view body's `.onDisappear` modifier: inlining
+    /// these statements in the modifier chain made the Swift compiler fail
+    /// type-checking with "unable to type-check this expression in
+    /// reasonable time" (Xcode on macOS 26.5 SDK, Release build).
+    private func handleLoupeDisappear() {
+        libraryJPEGROITask?.cancel()
+        LibraryJPEGROICache.shared.cancel(clear: true)
+        cameraNeighborTask?.cancel()
+        inspection.end()
+        _ = loadRevision.next()
+        _ = renderRevision.next()
+        LiveDevelopPreviewEngine.shared.cancelPending()
+        idleFullRenderTask?.cancel()
+        beforeRenderTask?.cancel()
+        finishCurrentROIForeground()
+        Task { await PreviewPreloader.shared.cancelForegroundSelection() }
+    }
+
+    /// Extracted from the view body's `.task(id:)` modifier (same reason as
+    /// `handleLoupeDisappear`): the interpolated identity string is computed
+    /// here so the modifier chain stays cheap for the type checker.
+    private var selectedLoadTaskID: String {
+        "\(appState.primarySelectedAssetID ?? "")|\(appState.primarySelectedAsset?.dateModified.timeIntervalSinceReferenceDate ?? 0)|\(appState.primarySelectedAsset?.fileSize ?? 0)|\(appState.displaySourceRevision)|\(selectedUsesCamera && is100PercentZoom)|\(nativeRAWFallbackIdentity ?? "")|\(selectedUsesCamera)|\(appState.workspaceMode)"
+    }
+
+    private var inspectionCenterWatchValue: CGPoint? {
+        is100PercentZoom ? inspection.center : nil
+    }
+
+    /// Body of the view's inspection-center `.onChange`, extracted verbatim.
+    private func handleInspectionCenterChange() {
+        if selectedUsesCamera { return }
+        if InspectionFrameLayout.canReuseNativeFrame(isNative: display.native, isROI: display.sourceRect != nil, zoomed: is100PercentZoom) && display.owns(assetID: appState.primarySelectedAssetID) && !isLoading && imageError == nil { return }
+        if !is100PercentZoom && display.owns(assetID: appState.primarySelectedAssetID) { InspectionFrameLayout.leaveNative(display: &display) }
+        InspectionTrace.event(is100PercentZoom ? "state.zoom_onchange_zoomed" : "state.zoom_onchange_fit_render", state: inspection)
+        if let asset = appState.primarySelectedAsset {
+            updateProcessedImage(with: activeXMP(for: asset))
+            if appState.comparisonMode != .off || appState.isBeforeToggled {
+                updateBeforeImage(for: asset)
+            }
+        }
+    }
+
+    /// Shared body of the live-develop / selected-asset XMP `.onChange`
+    /// modifiers, extracted verbatim.
+    private func handleDevelopXMPChange(_ newXMP: XMPMetadata?) {
+        DispatchQueue.main.async {
+            let latest = InspectionCachedROIPublication.resolveDeferredDevelopUpdate(captured: newXMP) {
+                guard let asset = appState.primarySelectedAsset else { return nil }
+                return activeXMP(for: asset)
+            }
+            updateProcessedImage(with: latest)
+        }
     }
 
     private func finishCurrentROIForeground() {
