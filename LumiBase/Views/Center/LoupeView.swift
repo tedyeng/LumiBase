@@ -969,6 +969,14 @@ public struct LoupeView: View {
                             },
                             drag: { delta in
                                 guard inspection.held, !showingHandoffProxy else { return }
+                                // A drag event can arrive after begin() but before the
+                                // zoomed re-render replaces these closures; the stale
+                                // clampSize is then the fit size, and applyDrag's clamp
+                                // forces the center to (0.5, 0.5) whenever the displayed
+                                // size fits the viewport. Drop drags whose captured
+                                // geometry is smaller than the live zoomed display size.
+                                let zoomedSize = inspection.displaySize(pixels: pixels, viewport: viewportSize, backing: backingScale)
+                                guard clampSize.width >= zoomedSize.width - 1, clampSize.height >= zoomedSize.height - 1 else { return }
                                 inspection.applyDrag(delta: delta, displayed: clampSize, viewport: viewportSize)
                                 // Geometry observer handles drag and double-click ROI invalidation.
                             },
