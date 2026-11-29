@@ -5,6 +5,16 @@ All notable changes to **LumiBase** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Loupe 100% Inspection Jumping to Image Center (`LoupeView`)**:
+  - A `mouseDragged` delivered after `begin()` but before the zoomed re-render still ran the previous render's closures, whose `clampSize` is the fit size; `applyDrag`'s clamp returns `0.5` for any axis whose displayed size fits the viewport, instantly centering the held inspection. Drag events whose captured geometry is smaller than the live zoomed display size are now dropped (verified against `com.lumibase.inspection` debug logs; see `docs/loupe-zoom-anchor-fix-zh-TW.md`).
+  - Mouse-triggered persistent zoom (double click) no longer recenters to (0.5, 0.5); it keeps the anchor computed from the click point. Only the keyboard toggle recenters. The inspection surface also resets its double-click pairing state when the presented photo changes, so clicks never pair across photos.
+  - A press landing while the newly selected frame's geometry is still a 1x1 placeholder now records a pending anchor and recomputes the center once the real frame is presented.
+- **RAW Loupe Proxy Queue Admission**: isolated the Loupe proxy admission queue from the filmstrip backlog so Develop inspection is not starved by thumbnail work (merged from the fast-library branch).
+- **Sidebar Bounds**: workspace toolbars wrap so the sidebar stays within the window bounds on narrow layouts (merged from the fast-library branch; see `docs/sidebar-bounds-fix-1.15.1.md`).
+
 ## [1.15.7] - 2026-11-14
 
 ### Fixed
