@@ -444,6 +444,13 @@ struct InspectionSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> Surface { Surface() }
     func updateNSView(_ view: Surface, context: Context) {
         if let previous = view.owner, previous.captureScope != captureScope { view.endCapture() }
+        // A short click on the previous photo must never pair with a press on
+        // the next photo to form a "double click": the system click count is
+        // time/position based and knows nothing about selection changes.
+        if view.presentedAssetID != presentedAssetID {
+            view.resetClickState()
+            view.presentedAssetID = presentedAssetID
+        }
         view.owner = self
     }
     static func dismantleNSView(_ view: Surface, coordinator: ()) {
@@ -452,6 +459,13 @@ struct InspectionSurface: NSViewRepresentable {
     }
     final class Surface: NSView {
         var owner: InspectionSurface?
+        var presentedAssetID: String?
+        /// Drops any in-progress double-click pairing (called when the
+        /// presented photo changes; see updateNSView).
+        func resetClickState() {
+            doubleClickCandidate = false
+            previousShortClick = false
+        }
         var wheel = InspectionWheelGate()
         var lastPoint: CGPoint?
         private var captureMonitor: Any?
@@ -622,6 +636,10 @@ public struct LoupeView: View {
     @State private var displayTicket = UUID()
     @State private var isLoading: Bool = false
     @State private var inspection = InspectionState()
+    /// Click point whose anchor could not be computed yet because the newly
+    /// selected asset's frame geometry was not ready at press time.
+    @State private var pendingAnchorPoint: CGPoint?
+    @State private var pendingAnchorAssetID: String?
     @State private var backingScale: CGFloat = 2
     @State private var roiPrototypeToggle = InspectionROIToggle()
     // Explicit persisted opt-in; never enables Develop RAW ROI implicitly.
@@ -928,10 +946,23 @@ public struct LoupeView: View {
                         InspectionSurface(
                             down: { point, count in
                                 Logger(subsystem: "com.lumibase.inspection", category: "state").debug("intent count=\(count) loading=\(isLoading) nativeFrame=\(display.native) hasFrame=\(display.image != nil) error=\(imageError != nil)")
-                                if count == 2 { inspection.end(); toggleZoom() }
+                                if count == 2 { inspection.end(); resolvePendingAnchor(allowSettled: true); toggleZoom(keepClickAnchor: true) }
                                 else {
                                     // Capture the clicked Fit source location before zooming,
                                     // including the selected asset's resident handoff frame.
+                                    // A fast press right after switching photos can land
+                                    // while the new frame's geometry is still a 1x1
+                                    // placeholder; begin() would anchor against that
+                                    // bogus fit size. Remember the raw point so
+                                    // resolvePendingAnchor() can recompute the center
+                                    // once the real frame arrives.
+                                    if pixels.width > 1 && pixels.height > 1 {
+                                        pendingAnchorPoint = nil
+                                        pendingAnchorAssetID = nil
+                                    } else {
+                                        pendingAnchorPoint = point
+                                        pendingAnchorAssetID = appState.primarySelectedAssetID
+                                    }
                                     inspection.begin(at: point, pixels: pixels, viewport: viewportSize)
                                     InspectionTrace.event("state.held_after_down_callback", state: inspection)
                                 }
@@ -1426,6 +1457,7 @@ public struct LoupeView: View {
             }
         }
          .onChange(of: display.image.map(ObjectIdentifier.init)) { _, _ in
+            resolvePendingAnchor()
             appState.publishDisplayedBitmap(display.image, assetID: display.assetID,
                 label: display.accurate ? "Developed display bitmap" : (displayIsCamera ? (display.native ? "JPEG • native 100% (not developed RAW)" : "JPEG • camera preview (not RAW clipping)") : "Preview • preparing accurate display"),
                 accurate: display.accurate, allowPreviewHistogram: displayIsCamera && !is100PercentZoom,
@@ -1487,10 +1519,39 @@ public struct LoupeView: View {
         }
     }
     
-    private func toggleZoom() {
+    /// Recomputes the inspection center from a click that landed before the
+    /// selected asset's frame geometry was ready (see the down handler).
+    /// No-ops until the real frame is presented. `allowSettled` covers the
+    /// double-click toggle path, where the press has already been released
+    /// (held == false) and persistent zoom is about to be toggled on.
+    private func resolvePendingAnchor(allowSettled: Bool = false) {
+        guard let point = pendingAnchorPoint else { return }
+        guard pendingAnchorAssetID == appState.primarySelectedAssetID else {
+            pendingAnchorPoint = nil
+            pendingAnchorAssetID = nil
+            return
+        }
+        guard allowSettled || inspection.held || inspection.persistent else {
+            pendingAnchorPoint = nil
+            pendingAnchorAssetID = nil
+            return
+        }
+        let disp = displayForSelectedAsset
+        guard disp.image != nil, disp.pixels.width > 1, disp.pixels.height > 1,
+              viewportPixels.width > 1, viewportPixels.height > 1 else { return }
+        var anchor = InspectionState()
+        anchor.begin(at: point, pixels: disp.pixels, viewport: viewportPixels)
+        inspection.center = anchor.center
+        pendingAnchorPoint = nil
+        pendingAnchorAssetID = nil
+    }
+
+    private func toggleZoom(keepClickAnchor: Bool = false) {
         guard !inspection.held else { return }
         inspection.persistent.toggle()
-        if inspection.persistent { inspection.center = CGPoint(x: 0.5, y: 0.5) }
+        // Mouse toggles keep the center that the press's begin() anchored at
+        // the click point; only position-less toggles (keyboard Z) recenter.
+        if inspection.persistent && !keepClickAnchor { inspection.center = CGPoint(x: 0.5, y: 0.5) }
         if (appState.comparisonMode != .off || appState.isBeforeToggled), let asset = appState.primarySelectedAsset {
             updateBeforeImage(for: asset)
         }
