@@ -135,3 +135,13 @@ Swift 版在 DJI 與 2147 兩張全面優於 Python bench。rawMAE 仍高（27�
   DSC02147 31.7 → 12.0（2147 的 LR 編輯未知，以 01982 相同參數試套）。
   BaselineToneKernel 經實測保留原預設（關閉或改 chroma 都更差）。
 - 注意：照片格縮圖走 ThumbnailLoader（內嵌預覽／CIRAW），不在此管線範圍。
+
+## 2026-11-30 後續決定：DNG 預設改回 CIRAWFilter
+
+三張參考照與 ARW 對照徹查後的結論（詳見當日工作紀錄）：
+
+- DNG 線性化解碼經獨立解碼器（LibRaw 解原始 ARW）交叉驗證無誤；Swift 服務與 Python 參考實作在相同操作點數值一致。
+- 差距來源是「DCP 規格渲染 ≠ ACR 成品」：Adobe Standard 天空在規格運算下飽和約 0.53，LR 成品約 0.37；試過曲線空間、LookTable 域、gamma 空間套表、DNG 內嵌 ColorMatrix 經典路徑，皆無法重現 ACR。develop 階段另有亮+飽和像素往紫的色相位移（疑曝光 Reinhard 肩部），未修。
+- CIRAWFilter 渲染同一批 DxO DNG 的天空為 (207°, S 0.44)，離 LR (211°, 0.37) 更近。
+
+Kit 決定：`dcpColorPipelineEnabled` 預設改為 false，DNG 走 CIRAWFilter；DCP 管線保留為 opt-in 實驗（defaults 設 true 可開）。develop 校準常數只對 DCP base 生效，不受影響。

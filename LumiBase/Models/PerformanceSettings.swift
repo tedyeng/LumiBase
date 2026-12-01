@@ -86,10 +86,13 @@ extension View {
         return RAWColorPipelineEngine(rawValue: saved) ?? .darkroom
     }
     /// Native DNG DCP color pipeline for demosaiced LinearRaw DNGs (route A trial).
-    /// Defaults to enabled on this trial branch; set the UserDefaults key
-    /// "dcpColorPipelineEnabled" to false to fall back to CIRAWFilter for DNGs.
+    /// Default OFF since 2026-11-30 (Kit's decision): measured against Lightroom
+    /// on DxO LinearRaw DNGs, the CIRAWFilter rendering sits closer to ACR than
+    /// the spec-faithful DCP rendering (sky saturation/hue), so DNGs use
+    /// CIRAWFilter by default. Set the UserDefaults key
+    /// "dcpColorPipelineEnabled" to true to opt into the DCP pipeline.
     public nonisolated static var currentDCPColorPipelineEnabled: Bool {
-        if UserDefaults.standard.object(forKey: "dcpColorPipelineEnabled") == nil { return true }
+        if UserDefaults.standard.object(forKey: "dcpColorPipelineEnabled") == nil { return false }
         return UserDefaults.standard.bool(forKey: "dcpColorPipelineEnabled")
     }
     public nonisolated static var currentHighlightPreviewQuality: HighlightPreviewQuality {
