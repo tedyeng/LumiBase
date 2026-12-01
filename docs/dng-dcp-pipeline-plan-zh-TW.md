@@ -42,9 +42,16 @@ LumiBase 目前的 RAW／DNG 顏色來自 Apple CIRAWFilter 的預設轉換：
 - 指標：全圖 MAE（0–255）；另做「只擬合全域增益」後的 MAE，隔離 LR 的曝光編輯對色調的影響，單獨看顏色接近程度。
 - 離線試作（Python 參考實作）先行驗證數學，再移植 Swift；Swift 版以同組檔案做輸出對照，數字需與參考實作一致（±1 MAE 內）。
 
-### 離線試作結果
+### 離線試作結果（2026-11-30，Python 參考實作）
 
-（待 bench 完成後填入：P0 僅矩陣／P1 +HueSat／P2 +曲線／P3 +LookTable 的 raw 與 gain-fitted MAE。）
+管線機械面全部打通：JPEG XL 的 DNG 1.7 主影像可解碼；LinearizationTable（1024 項）正確還原線性值（中位數 0.086、p99 0.49，符合日光場景）；AsShotNeutral 白平衡、BaselineExposure +0.35、ForwardMatrix 插值、HueSat 與 LookTable 三線性套用皆可運行，輸出色相與 Adobe 同族（天空 P3 (123,183,225) vs Adobe (117,169,222)）。
+
+但對現有基準照的總 MAE 未勝現行 app 輸出（P3 24.8 vs LumiBase 9.6），且吸收色調差後的殘差亦然（13.5 vs 5.2）。主因是基準不乾淨，而非管線方向錯誤：
+
+- 對照的 LR 輸出用的是 **Adobe Landscape** 描述檔＋整套 develop 編輯（Exposure +0.50、Shadows +50、Highlights −50、Vibrance +10 等）；試作套的是 **Adobe Standard** 且零 develop 編輯。P3 在中低階系統性偏暗（磚牆 63 vs 107）正是缺 Shadows +50 與 ACR 預設曲線的形狀。
+- 試作的色相誤差（飽和加權）5.0° vs LumiBase 2.7°、飽和 MAE 15.7 vs 12.8：差距部分來自 Landscape 本身比 Standard 更飽和，以及 LumiBase 那張有套用 XMP 的 Vibrance +10、試作沒有 develop 階段。
+
+**結論：機械驗證通過，色彩準確度未定論。** 需要一張乾淨對照才能判定：同一個 DNG 在 Lightroom 以「全部預設值＋Adobe Standard」輸出。在拿到之前，不應以現有數字調整管線參數（會對著 Landscape＋編輯的目標過擬合）。
 
 先行證據（2026-11-30）：
 - 把 HueSat／LookTable 套在「已渲染的 sRGB 輸出」上：MAE 9.5 → 28.7，明確變差 — 證明表格只能在相機線性空間套用，捷徑不可行。
