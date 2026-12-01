@@ -53,6 +53,23 @@ LumiBase 目前的 RAW／DNG 顏色來自 Apple CIRAWFilter 的預設轉換：
 
 **結論：機械驗證通過，色彩準確度未定論。** 需要一張乾淨對照才能判定：同一個 DNG 在 Lightroom 以「全部預設值＋Adobe Standard」輸出。在拿到之前，不應以現有數字調整管線參數（會對著 Landscape＋編輯的目標過擬合）。
 
+### 離線試作結果（續，2026-11-30 晚：取得 Adobe Standard 對照後）
+
+用戶提供同 DNG、同 develop 編輯、僅描述檔改 Adobe Standard 的 LR 輸出（`DSC01982-DXO6_raw-2.jpg`；面板確認 WB As Shot = 5800K／Tint +25，雙光源插值權重定為 0.905）。補充事實：只換描述檔（Landscape→Standard）本身就差 MAE 13.4 — 描述檔是顏色差距的一級來源。
+
+色調不變指標（避開 develop 編輯的色調干擾）對 Adobe Standard 對照：
+
+| 渲染 | 色度 MAE | 色相誤差（飽和像素） |
+|---|---|---|
+| LumiBase 現行輸出 | 2.98 | 2.99° |
+| 試作管線（FM 矩陣＋曲線＋LookTable，不含 HueSat） | 4.26 | **2.80°** |
+| 試作管線（含 HueSat，各種布局） | 3.4–7.9 | 3.2–6.6°（皆變差） |
+
+- DCP 標籤結構已由原始 IFD 確認：0xC6F9 = HueSatMapDims **(90, 30, 1)**、0xC6FA/FB = 雙光源 HueSatMapData、0xC6FD = HueSatMapEncoding **0（linear）**、0xC725/26 = LookTableDims/Data。既有 parser 的標籤註解有多處錯誤（例如把 0xC6F8 註為 ProfileName 的十進位寫錯），擴充 parser 時需一併校正。
+- **HueSat 是未解問題**：dims、軸序、符號、雙表配對共十餘種組合全部使色相變差；不套 HueSat 反而最好。推測我的 HSV 查表與 ACR 的實作細節有出入（飽和座標定義或套用域）。Swift 階段應對照 Adobe DNG SDK 的 `dng_hue_sat_map` 開源實作逐行核對，不要自行猜測；在核對完成前，HueSat 以 feature flag 預設關閉。
+- 色度 MAE 仍落後 LumiBase（4.26 vs 2.98），主因是飽和度分布：試作在飽和像素上平均比對照高 21%（LumiBase 高 15%）— 與 develop 階段的 Vibrance／Saturation 對應方式有關，屬管線後段的 parity 問題，不是 DCP 階段本身。
+- ColorMatrix 反矩陣路徑（未做色適應的 naive 版）色相誤差 61°，明確錯誤；ForwardMatrix 路徑為正確主線。
+
 先行證據（2026-11-30）：
 - 把 HueSat／LookTable 套在「已渲染的 sRGB 輸出」上：MAE 9.5 → 28.7，明確變差 — 證明表格只能在相機線性空間套用，捷徑不可行。
 - 對 LumiBase 輸出做離線擬合（全域曲線＋3×3 矩陣）：MAE 9.5 → 4.0 — 證明差距主要來自曲線與色彩轉換層，本計畫的著力點正確。
