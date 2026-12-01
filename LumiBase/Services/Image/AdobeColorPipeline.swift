@@ -24,7 +24,7 @@ public final class AdobeColorPipeline: Sendable {
         
         let isRaw = isRaw ?? (baseHolder?.isRaw ?? false)
         let hasDevelopEdits = xmp.hasDevelopEdits
-        let cal: DevelopCalibration = (baseHolder?.isDCPBase == true) ? .dcpBase : .identity
+        let cal: DevelopCalibration = (baseHolder?.isDCPBase == true) ? .dcpBase : (isRaw ? .cirrawBase : .identity)
         
         // If non-raw without develop edits, passthrough untouched
         if !isRaw && !hasDevelopEdits {
@@ -315,6 +315,12 @@ public final class AdobeColorPipeline: Sendable {
         let exposure: Double, shadows: Double, saturation: Double, highlights: Double, contrast: Double
         public static let identity = DevelopCalibration(exposure: 1, shadows: 1, saturation: 1, highlights: 1, contrast: 1)
         public static let dcpBase = DevelopCalibration(exposure: 4.2, shadows: 1.6, saturation: 0.7, highlights: 1, contrast: 1)
+        /// CIRAW bases under-respond to the exposure and shadows sliders by
+        /// roughly 15-25% versus ACR and slightly over-respond to vibrance /
+        /// saturation (fitted 2026-12-01 on the DJI + Sony test frames:
+        /// exposure gain took DJI MAE 9.12 -> 8.01, shadows + vibrance took
+        /// DSC01982 7.34 -> 6.76). Zero edits stay zero under any gain.
+        public static let cirrawBase = DevelopCalibration(exposure: 1.2, shadows: 1.2, saturation: 0.85, highlights: 1, contrast: 1)
     }
 
     public func processDarkroom(image: CIImage, xmp: XMPMetadata, cal: DevelopCalibration = .identity) -> CIImage {
