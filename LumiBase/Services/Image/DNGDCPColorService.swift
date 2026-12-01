@@ -210,6 +210,7 @@ public enum DNGDCPColorService {
         let hueSatDims = stage.hueSatDims
         let look = stage.lookTable
         let lookDims = stage.lookDims
+        let toneCurve = stage.toneCurve
 
         DispatchQueue.concurrentPerform(iterations: height) { row in
             let rowBase = row * width * 3
@@ -244,6 +245,16 @@ public enum DNGDCPColorService {
                     (r, g, b) = applyTable(r: r, g: g, b: b, table: look, dims: lookDims)
                 }
 
+                // ACR default rendering curve: applied in gamma space (as in the
+                // validated reference), then converted back to linear so the app
+                // develop stage works on a base with ACR's default tone shape.
+                // Without this the DCP base is strictly linear and renders far
+                // darker/flatter than both ACR and the old CIRAWFilter base
+                // (which had Apple's boost curve baked in).
+                r = Self.applyDefaultToneCurve(r, curve: toneCurve)
+                g = Self.applyDefaultToneCurve(g, curve: toneCurve)
+                b = Self.applyDefaultToneCurve(b, curve: toneCurve)
+
                 let o = dstRow + col * 4
                 dst[o] = Float16(r)
                 dst[o + 1] = Float16(g)
@@ -254,6 +265,14 @@ public enum DNGDCPColorService {
 
         let image = CIImage(cvPixelBuffer: pixelBuffer)
         return BaseResult(image: image, temperature: Float(stage.temperature))
+    }
+
+    private static func applyDefaultToneCurve(_ linear: Float, curve: PchipCurve) -> Float {
+        let x = max(linear, 0)
+        let enc = x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1.0 / 2.4) - 0.055
+        let y = max(curve.evaluate(Double(enc)), 0)
+        let dec = y <= 0.04045 ? y / 12.92 : pow((y + 0.055) / 1.055, 2.4)
+        return Float(dec)
     }
 
     /// HSV table application (HueSatMap / LookTable), trilinear with hue wrap.
@@ -316,6 +335,51 @@ public enum DNGDCPColorService {
     }
 }
 
+// MARK: - Monotone cubic (PCHIP) curve
+
+/// Fritsch-Carlson monotone cubic interpolation, matching scipy's
+/// PchipInterpolator used by the validated reference implementation.
+/// Extrapolates linearly with the end slope outside the point range.
+private struct PchipCurve {
+    let xs: [Double], ys: [Double], ms: [Double] // node slopes
+
+    init(points: [(x: Double, y: Double)]) {
+        let pts = points.sorted { $0.x < $1.x }
+        xs = pts.map(\.x); ys = pts.map(\.y)
+        let n = pts.count
+        var h = [Double](repeating: 0, count: max(n - 1, 0))
+        var d = [Double](repeating: 0, count: max(n - 1, 0))
+        for i in 0..<(n - 1) { h[i] = xs[i + 1] - xs[i]; d[i] = (ys[i + 1] - ys[i]) / h[i] }
+        var m = [Double](repeating: 0, count: n)
+        if n == 2 { m[0] = d[0]; m[1] = d[0] }
+        if n > 2 {
+            m[0] = d[0]; m[n - 1] = d[n - 2]
+            for i in 1..<(n - 1) {
+                if d[i - 1] * d[i] <= 0 { m[i] = 0 }
+                else {
+                    let w1 = 2 * h[i] + h[i - 1], w2 = h[i] + 2 * h[i - 1]
+                    m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
+                }
+            }
+        }
+        ms = m
+    }
+
+    func evaluate(_ x: Double) -> Double {
+        let n = xs.count
+        guard n >= 2 else { return ys.first ?? x }
+        if x <= xs[0] { return ys[0] + ms[0] * (x - xs[0]) }
+        if x >= xs[n - 1] { return ys[n - 1] + ms[n - 1] * (x - xs[n - 1]) }
+        var lo = 0, hi = n - 1
+        while hi - lo > 1 { let mid = (lo + hi) / 2; if xs[mid] <= x { lo = mid } else { hi = mid } }
+        let h = xs[lo + 1] - xs[lo]
+        let t = (x - xs[lo]) / h
+        let t2 = t * t, t3 = t2 * t
+        return (2 * t3 - 3 * t2 + 1) * ys[lo] + (t3 - 2 * t2 + t) * h * ms[lo]
+             + (-2 * t3 + 3 * t2) * ys[lo + 1] + (t3 - t2) * h * ms[lo + 1]
+    }
+}
+
 // MARK: - DCP stage precomputation (DNG SDK math, mirrors the validated reference)
 
 private struct DCPStage {
@@ -325,6 +389,7 @@ private struct DCPStage {
     let hueSatDims: [Int]?
     let lookTable: [Float]?
     let lookDims: [Int]?
+    let toneCurve: PchipCurve
 
     static let xyzD50ToSRGB: [Float] = [
         3.1338561, -1.6168667, -0.4906146,
@@ -446,6 +511,14 @@ private struct DCPStage {
             self.lookDims = dims
         } else {
             self.lookTable = nil; self.lookDims = nil
+        }
+
+        // Default rendering curve: the profile's own ProfileToneCurve when it
+        // has one, otherwise ACR's default curve (Adobe Standard has none).
+        if let tc = profile.toneCurve, tc.count >= 2 {
+            self.toneCurve = PchipCurve(points: tc.map { (x: Double($0.x), y: Double($0.y)) })
+        } else {
+            self.toneCurve = PchipCurve(points: [(0.0, 0.0), (0.25, 0.175), (0.5, 0.525), (0.75, 0.85), (1.0, 1.0)])
         }
     }
 
