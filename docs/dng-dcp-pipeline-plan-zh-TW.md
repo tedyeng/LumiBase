@@ -115,3 +115,23 @@ Swift 版在 DJI 與 2147 兩張全面優於 Python bench。rawMAE 仍高（27�
 1. **ProPhoto 矩陣必須成對**：XYZ→ProPhoto 用 DNG SDK 值時，其反矩陣 [1][1] 是 0.7118741，不是常見 ROMM 公布值的 1.3039675；混用會把綠軸放大約 1.83 倍，整圖偏綠。
 2. **JPEG XL tile 解碼**：ImageIO 需要 `kCGImageSourceTypeIdentifierHint = public.jpeg-xl` 才認得裸 JXL codestream；CoreGraphics 無 3 通道 16-bit 整數 context，須畫入 RGBA 16-bit context 再拆通道；bitmap buffer 本身已是 top-first，**不要**再垂直翻轉（翻轉會產生 tile 列帶狀錯位）。
 3. CGContext 顏色空間用 tile 影像自身的（Rec.2020 linear），值為 passthrough，不可指定別的空間以免被轉換。
+
+## 後續（2026-11-30 晚）：develop 階段強度校準
+
+試用回饋：Loupe 全管線下 DCP 路徑仍明顯比 LR 暗、色調不同。以完整管線 harness
+（loadBaseHolder → renderProcessed → 真實 XMP）拆解後確認：
+
+- 實際生效路徑不是 processDarkroom：NativeHighlightsService 預設開啟，
+  Highlights < 0 的照片一律走 PV2012 路徑（process() 步驟 1–9）。
+- 量測分解（DSC01982／DJI_0853）：色相誤差僅 3–5°、curveFit 3.5 左右，
+  主差距是陰影／中階亮度不足（V 分位比 LR 低約 1.45 倍）與飽和度分布。
+  原因：核心 kernels 當初是在 CIRAWFilter 已提亮的 display-referred base 上
+  調的，套到 scene-linear 的 DCP base 上，曝光與陰影的反應強度遠不足。
+- 修法：ACR 預設曲線烘入 DCP base（commit fed5e0f）；develop 強度按 base
+  來源分流校準（AdobeColorPipeline.DevelopCalibration，僅 DCP base 生效：
+  曝光 ×4.2、陰影 ×1.6、飽和 ×0.7；CIRAW base 維持原強度，輸出已驗證
+  byte-identical）。BaseImageHolder 新增 isDCPBase 旗標傳遞來源。
+- 結果（全管線 MAE vs LR）：DSC01982 32.5 → 8.7、DJI_0853 31.6 → 14.4、
+  DSC02147 31.7 → 12.0（2147 的 LR 編輯未知，以 01982 相同參數試套）。
+  BaselineToneKernel 經實測保留原預設（關閉或改 chroma 都更差）。
+- 注意：照片格縮圖走 ThumbnailLoader（內嵌預覽／CIRAW），不在此管線範圍。

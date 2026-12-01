@@ -68,6 +68,10 @@ public struct BaseImageHolder: @unchecked Sendable {
     /// False for embedded previews and unverified ImageIO RAW fallbacks.
     public var supportsNativeInspection: Bool = true
     public var highlightsSource: HighlightsSourceRecipe? = nil
+    /// True when the base was rendered by the native DNG DCP pipeline
+    /// (DNGDCPColorService) instead of CIRAWFilter. The develop stage uses
+    /// this to pick its strength calibration (see AdobeColorPipeline).
+    public var isDCPBase: Bool = false
 }
 
 /// High-resolution RAW and raster image loader for Loupe view
@@ -289,7 +293,8 @@ public final class RAWImageLoader: @unchecked Sendable {
                         baseExposure: baseExp,
                         isRaw: isRaw,
                         supportsNativeInspection: supportsNativeInspection,
-                        highlightsSource: supportsNativeInspection && isRaw && !usedDCPColorPipeline ? HighlightsSourceRecipe(url: url) : nil
+                        highlightsSource: supportsNativeInspection && isRaw && !usedDCPColorPipeline ? HighlightsSourceRecipe(url: url) : nil,
+                        isDCPBase: usedDCPColorPipeline
                     )
             
                     guard !cancellation.isCancelled else { return nil }
