@@ -32,11 +32,21 @@ public final class AdobeColorPipeline: Sendable {
         }
         
         let useAdvancedRAWHighlights = isRaw && NativeHighlightsService.isAdvancedEnabled(for: xmp) && ((xmp.highlights2012 ?? 0) < 0 || xmp.advancedRAWHighlightRecovery == true)
-        if isRaw && PerformanceSettings.currentRAWPipelineEngine == .darkroom && !useAdvancedRAWHighlights {
-            return processDarkroom(image: image, xmp: xmp, cal: cal)
-        }
-        
+
+        // LinearRaw DNG shadow compensation: CIRAWFilter renders linear DNGs
+        // with crushed shadows versus the same camera's Bayer rendering (no
+        // equivalent of the Bayer path's black-level / gain interpretation).
+        // The loader derived a strength from the file's BaselineExposure;
+        // apply the fitted lift to whichever base reached us (including the
+        // native-highlights re-render) before any develop step.
         var current = image
+        if isRaw, let comp = baseHolder?.linearDNGShadowComp, comp > 0.001 {
+            current = LinearDNGShadowCompKernel.apply(image: current, strength: Float(comp))
+        }
+
+        if isRaw && PerformanceSettings.currentRAWPipelineEngine == .darkroom && !useAdvancedRAWHighlights {
+            return processDarkroom(image: current, xmp: xmp, cal: cal)
+        }
         
         // 1. Optical Exposure Compensation (Lightcraft-grade Optical Exposure & Reinhard Shoulder)
         // If RAW demosaicing already applied native EV, only apply the live delta
@@ -999,5 +1009,37 @@ public enum BaselineToneKernel {
         let chroma = Float(tune("LB_BA_CHROMA", 0.8)) ?? 0.8
         let bright = Float(tune("LB_BA_BRIGHT", 0.88)) ?? 0.88
         return kernel.apply(extent: image.extent, arguments: [image, lift, chroma, bright]) ?? image
+    }
+}
+
+/// Ratio-preserving shadow lift for CIRAWFilter-rendered LinearRaw DNGs.
+/// The gain curve is the value-percentile ratio between the DxO LinearRaw
+/// render and the same shot's Bayer DNG render (DJI_0853, 2026-11-30):
+/// 2.2x at p1 tapering to ~1.04x at p97 — CIRAWFilter's linear path loses
+/// the bottom of the tone scale, not a uniform exposure step. The gain is
+/// driven by the pixel's max channel so hue and saturation ratios survive.
+private enum LinearDNGShadowCompKernel {
+    private static let kernel = CIColorKernel(source: """
+        kernel vec4 linearDNGShadowComp(__sample s, float strength) {
+            vec3 c = max(s.rgb, vec3(0.0));
+            float v = max(c.r, max(c.g, c.b));
+            float g;
+            if (v < 0.020) { g = mix(2.40, 2.20, v / 0.020); }
+            else if (v < 0.071) { g = mix(2.20, 1.44, (v - 0.020) / 0.051); }
+            else if (v < 0.125) { g = mix(1.44, 1.28, (v - 0.071) / 0.054); }
+            else if (v < 0.298) { g = mix(1.28, 1.21, (v - 0.125) / 0.173); }
+            else if (v < 0.545) { g = mix(1.21, 1.13, (v - 0.298) / 0.247); }
+            else if (v < 0.761) { g = mix(1.13, 1.10, (v - 0.545) / 0.216); }
+            else if (v < 0.851) { g = mix(1.10, 1.05, (v - 0.761) / 0.090); }
+            else if (v < 0.902) { g = mix(1.05, 1.04, (v - 0.851) / 0.051); }
+            else { g = mix(1.04, 1.00, clamp((v - 0.902) / 0.098, 0.0, 1.0)); }
+            float gain = 1.0 + strength * (g - 1.0);
+            return vec4(c * gain, s.a);
+        }
+        """)
+
+    static func apply(image: CIImage, strength: Float) -> CIImage {
+        guard let kernel, !image.extent.isInfinite, strength > 0.001 else { return image }
+        return kernel.apply(extent: image.extent, arguments: [image, strength]) ?? image
     }
 }

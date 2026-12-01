@@ -33,6 +33,22 @@ public enum DNGDCPColorService {
         return renderBase(raster: raster, meta: meta, profile: profile)
     }
 
+    /// Shadow-compensation strength (0...1) for a LinearRaw DNG that will be
+    /// rendered through CIRAWFilter instead of this service. CIRAWFilter's
+    /// linear-DNG path crushes shadows relative to the same camera's Bayer
+    /// rendering (no equivalent of the Bayer path's black-level / gain-map
+    /// interpretation). The strength follows the file's own BaselineExposure:
+    /// DxO exports carrying +0.35 (e.g. Sony A7R V) already render at matching
+    /// levels through CIRAWFilter and need no compensation; files at 0
+    /// (e.g. DJI Mini 3 Pro) need full compensation. Returns 0 for files that
+    /// are not LinearRaw DNGs. Fitted 2026-11-30 on the Big Bend reference set.
+    public static func linearDNGShadowCompensation(url: URL) -> Double {
+        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+              let tiff = TIFFReader(data: data),
+              let meta = DNGMetadata(tiff: tiff) else { return 0 }
+        return min(max((0.35 - meta.baselineExposure) / 0.35, 0), 1)
+    }
+
     // MARK: - Linear raster decode
 
     private static func decodeLinearRaster(tiff: TIFFReader, meta: DNGMetadata) -> [Float]? {

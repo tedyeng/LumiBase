@@ -72,6 +72,10 @@ public struct BaseImageHolder: @unchecked Sendable {
     /// (DNGDCPColorService) instead of CIRAWFilter. The develop stage uses
     /// this to pick its strength calibration (see AdobeColorPipeline).
     public var isDCPBase: Bool = false
+    /// Shadow compensation strength (0...1) for CIRAWFilter-rendered LinearRaw
+    /// DNGs, derived by the loader from the file's BaselineExposure and applied
+    /// by AdobeColorPipeline at process entry. 0 = no compensation.
+    public var linearDNGShadowComp: Double = 0
 }
 
 /// High-resolution RAW and raster image loader for Loupe view
@@ -294,7 +298,9 @@ public final class RAWImageLoader: @unchecked Sendable {
                         isRaw: isRaw,
                         supportsNativeInspection: supportsNativeInspection,
                         highlightsSource: supportsNativeInspection && isRaw && !usedDCPColorPipeline ? HighlightsSourceRecipe(url: url) : nil,
-                        isDCPBase: usedDCPColorPipeline
+                        isDCPBase: usedDCPColorPipeline,
+                        linearDNGShadowComp: (!usedDCPColorPipeline && pathExtension == "dng")
+                            ? DNGDCPColorService.linearDNGShadowCompensation(url: url) : 0
                     )
             
                     guard !cancellation.isCancelled else { return nil }

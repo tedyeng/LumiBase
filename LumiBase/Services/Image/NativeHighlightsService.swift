@@ -212,7 +212,9 @@ final class NativeHighlightsService: @unchecked Sendable {
         guard let out = raw.outputImage else { return nil }
         let holder = BaseImageHolder(full: out, display: out, interactive: out,
             fullExtent: out.extent, displayExtent: out.extent, interactiveExtent: out.extent,
-            baseTemperature: temperature, baseTint: tint, baseExposure: metadataExposure, isRaw: true)
+            baseTemperature: temperature, baseTint: tint, baseExposure: metadataExposure, isRaw: true,
+            linearDNGShadowComp: source.url.pathExtension.lowercased() == "dng"
+                ? DNGDCPColorService.linearDNGShadowCompensation(url: source.url) : 0)
         guard !Task.isCancelled, source.isCurrent else { return nil }
         stateLock.lock(); defer { stateLock.unlock() }
         guard ticket == generation else { return nil }

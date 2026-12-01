@@ -145,3 +145,11 @@ Swift 版在 DJI 與 2147 兩張全面優於 Python bench。rawMAE 仍高（27�
 - CIRAWFilter 渲染同一批 DxO DNG 的天空為 (207°, S 0.44)，離 LR (211°, 0.37) 更近。
 
 Kit 決定：`dcpColorPipelineEnabled` 預設改為 false，DNG 走 CIRAWFilter；DCP 管線保留為 opt-in 實驗（defaults 設 true 可開）。develop 校準常數只對 DCP base 生效，不受影響。
+
+## 2026-11-30 晚追加：CIRAW 路徑的 LinearRaw DNG 暗部補償（Kit 選「只補亮度」）
+
+診斷：CIRAW 解 DxO 線性 DNG 與解原始 RAW 的差距有三層 —(1) app 整體色調本就比 LR 暗（ARW 亦然，非 DNG 問題）；(2) Sony 天空色相 −5° 是 CIRAW 對線性 DNG 用檔案內嵌 ColorMatrix、對 ARW 用內建 profile 的矩陣差，色溫／tint 都修不了（tint 推天空會壞沙地），不修；(3) DJI 那張額外暗，是暗部被壓（分位比 p1 2.2× → p97 1.04×），主因 CIRAW 對 Bayer 原檔有黑位／增益圖解讀、線性路徑沒有。
+
+修法（commit 待填）：loader 與 NativeHighlightsService 兩處 holder 都依檔案 BaselineExposure 推補償強度 s = clamp((0.35 − BE)/0.35, 0, 1)（Sony BE 0.35 → 0、DJI BE 0 → 1），AdobeColorPipeline.process 起點以 LinearDNGShadowCompKernel（依 max 通道查分位比曲線、等比放大 RGB）套用，native-highlights 重渲路徑也覆蓋。DNGDCPColorService.linearDNGShadowCompensation 只讀 TIFF metadata，非 LinearRaw 回 0。
+
+驗證（harness）：DJI 含編輯渲染 meanV 0.519 → 0.569，與 M3P 原始檔 app 渲染 0.569 完全一致（p50 0.624 vs 0.627、天空 V 0.81 vs 0.82）；Sony 01982／2147 渲染與 v4 byte-identical（MD5 相同）。零編輯時最深暗部（p5–p10）略過補約 15%，屬兩條 CIRAW 設定（loader darkroom vs service PV2012 式）共用一條曲線的折衷，含編輯路徑為準。
