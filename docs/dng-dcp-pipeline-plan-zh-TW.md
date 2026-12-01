@@ -88,3 +88,30 @@ LumiBase 目前的 RAW／DNG 顏色來自 Apple CIRAWFilter 的預設轉換：
 2. Parser 擴充＋單元測試（以 A7R V 的 Adobe Standard DCP 為 fixture）。
 3. DNG 線性讀取＋管線接入（feature flag），以基準案例做 A/B。
 4. UI：profile 選擇真正連動 render；無對應 DCP 時明確提示。
+
+### Swift 實作結果（2026-11-30 深夜，取代上文 HueSat 未解的結論）
+
+已完成分期 2、3：`DCPProfileParser` 擴充 HueSatMap／LookTable 解析；新增 `DNGDCPColorService`（TIFF 讀取、JPEG XL tile 解碼、DCP 色彩階段）；`RAWImageLoader` 在 DNG＋開關開啟時優先走新管線，失敗自動 fallback CIRAWFilter；開關為 UserDefaults `dcpColorPipelineEnabled`（未設定＝開啟）。Release build 成功，試用版在 `LumiBase-builds/DCP-Trial-20261130/`。
+
+更正與定案：
+
+- **HueSatMapEncoding 的 tag 是 51107（0xC6FB 之後的 0xC6FD 是別的欄位）**；本檔缺此 tag → linear 編碼，上文「0xC6FD = Encoding 0」作廢。
+- **HueSat 未解之謎已解**：主因是離線 bench 的 hsv2rgb 條件覆寫 bug（identity table 誤差 0.98；改 band 條件後 1e-15）。對照 RawTherapee `rtengine/dcp.cc` 確認：HueSat 在 ProPhoto 線性空間套用、標準 HSV、trilinear 布局 [hue][sat][val]、矩陣走 DNG SDK neutralToXy 數學 — 修正後 bench 與此一致。
+- **HueSat 預設改為 ON**：三張實測中 DJI_0853（curveFit 13.84→8.71）與 DSC02147（chroma 11.39→7.56）含 HueSat 明顯較好；DSC01982 不含 HueSat 略好（屬 develop 階段 parity 範圍）。照規格預設開啟。
+- 矩陣採 V3 構造（FM 路徑＋D50 sRGB 矩陣 row-normalize roundtrip）；Swift 版算出的 cameraToXYZ 與 Python 參考實作小數 6 位完全一致，三張色溫 5787K／4966K／4458K 與 LR 顯示（5800K／4950K）吻合。
+
+Swift harness（僅 DCP 基礎階段＋EV，未含 app 的 PV2012 develop 階段）對 LR 輸出的色調不變指標：
+
+| 照片 | hueErr | curveFit MAE | chromaErr | （Python bench 同指標 hueErr／curveFit） |
+|---|---|---|---|---|
+| DSC01982（Adobe Standard 對照） | 3.90° | 12.67 | 11.28 | 5.02°／11.29（noHS 版） |
+| DJI_0853 | 6.93° | 8.94 | 10.50 | 10.33°／13.35 |
+| DSC02147 | 5.63° | 14.01 | 21.30 | 7.89°／17.25 |
+
+Swift 版在 DJI 與 2147 兩張全面優於 Python bench。rawMAE 仍高（27–40）是預期的：harness 沒有 develop 編輯（曲線、Highlights/Shadows、Vibrance），app 內由既有 PV2012 階段補上。線性化解碼已逐項核對：Swift raster 各通道 percentiles 與 Python（tifffile）至小數 3–4 位一致。
+
+實作陷阱（已在程式碼註解標明，後人勿再踩）：
+
+1. **ProPhoto 矩陣必須成對**：XYZ→ProPhoto 用 DNG SDK 值時，其反矩陣 [1][1] 是 0.7118741，不是常見 ROMM 公布值的 1.3039675；混用會把綠軸放大約 1.83 倍，整圖偏綠。
+2. **JPEG XL tile 解碼**：ImageIO 需要 `kCGImageSourceTypeIdentifierHint = public.jpeg-xl` 才認得裸 JXL codestream；CoreGraphics 無 3 通道 16-bit 整數 context，須畫入 RGBA 16-bit context 再拆通道；bitmap buffer 本身已是 top-first，**不要**再垂直翻轉（翻轉會產生 tile 列帶狀錯位）。
+3. CGContext 顏色空間用 tile 影像自身的（Rec.2020 linear），值為 passthrough，不可指定別的空間以免被轉換。

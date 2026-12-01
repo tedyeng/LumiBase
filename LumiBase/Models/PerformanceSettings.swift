@@ -85,6 +85,13 @@ extension View {
         let saved = UserDefaults.standard.string(forKey: "rawColorPipelineEngine") ?? RAWColorPipelineEngine.darkroom.rawValue
         return RAWColorPipelineEngine(rawValue: saved) ?? .darkroom
     }
+    /// Native DNG DCP color pipeline for demosaiced LinearRaw DNGs (route A trial).
+    /// Defaults to enabled on this trial branch; set the UserDefaults key
+    /// "dcpColorPipelineEnabled" to false to fall back to CIRAWFilter for DNGs.
+    public nonisolated static var currentDCPColorPipelineEnabled: Bool {
+        if UserDefaults.standard.object(forKey: "dcpColorPipelineEnabled") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "dcpColorPipelineEnabled")
+    }
     public nonisolated static var currentHighlightPreviewQuality: HighlightPreviewQuality {
         let savedQuality = UserDefaults.standard.object(forKey: "highlightPreviewQuality") as? Int ?? HighlightPreviewQuality.fast.rawValue
         return HighlightPreviewQuality(rawValue: savedQuality) ?? .fast

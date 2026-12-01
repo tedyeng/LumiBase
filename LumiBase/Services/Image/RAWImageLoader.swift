@@ -154,9 +154,23 @@ public final class RAWImageLoader: @unchecked Sendable {
                     var baseTemp: Float? = nil
                     var baseTint: Float? = nil
                     var baseExp: Float? = nil
-            
+                    var usedDCPColorPipeline = false
+
+                    // 0. Native DNG DCP color pipeline for demosaiced LinearRaw DNGs
+                    // (Adobe DCP color instead of Apple's CIRAWFilter rendering).
+                    // Any mismatch falls through to CIRAWFilter below.
+                    if isRaw, pathExtension == "dng", PerformanceSettings.currentDCPColorPipelineEnabled,
+                       let dcpBase = DNGDCPColorService.makeBaseImage(url: url) {
+                        baseCIImage = dcpBase.image
+                        baseTemp = dcpBase.temperature
+                        baseTint = 0.0
+                        baseExp = 0.0
+                        supportsNativeInspection = true
+                        usedDCPColorPipeline = true
+                    }
+
                     // 1. Try CIRAWFilter for Apple RAW engine
-                    if isRaw {
+                    if isRaw, baseCIImage == nil {
                         if let rawFilter = CIRAWFilter(imageURL: url) {
                             // Pass native RAW decode parameters
                             let defaultTemp = rawFilter.neutralTemperature
@@ -275,7 +289,7 @@ public final class RAWImageLoader: @unchecked Sendable {
                         baseExposure: baseExp,
                         isRaw: isRaw,
                         supportsNativeInspection: supportsNativeInspection,
-                        highlightsSource: supportsNativeInspection && isRaw ? HighlightsSourceRecipe(url: url) : nil
+                        highlightsSource: supportsNativeInspection && isRaw && !usedDCPColorPipeline ? HighlightsSourceRecipe(url: url) : nil
                     )
             
                     guard !cancellation.isCancelled else { return nil }
