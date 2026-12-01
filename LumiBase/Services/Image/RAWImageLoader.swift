@@ -334,19 +334,26 @@ public final class RAWImageLoader: @unchecked Sendable {
             let targetExtent = fullResolution ? baseHolder.fullExtent : (interactive ? baseHolder.interactiveExtent : baseHolder.displayExtent)
         
             let processed: CIImage
+            var usedNative = false
             if NativeHighlightsService.applies(holder: baseHolder, xmp: xmp),
                let source = baseHolder.highlightsSource, let xmp {
                 let isFull = fullResolution || (!interactive && PerformanceSettings.currentHighlightPreviewQuality == .full)
                 let maxTarget = fullResolution ? nil : max(targetExtent.width, targetExtent.height)
-                guard let native = NativeHighlightsService.shared.image(
+                if let native = NativeHighlightsService.shared.image(
                     source: source,
                     xmp: xmp,
                     cameraModel: cameraModel,
                     isFullRes: isFull,
                     maxDimension: maxTarget,
                     isCurrent: isCurrent
-                ) else { return nil }
-                processed = native
+                ) {
+                    processed = native
+                    usedNative = true
+                } else if NativeHighlightsService.shared.gateDeclined(source: source, xmp: xmp, isFullRes: isFull) {
+                    // Clipping gate: nothing in the frame is actually clipped,
+                    // so render through the normal pipeline instead.
+                    processed = AdobeColorPipeline.shared.process(image: targetBase, cameraModel: cameraModel, xmp: xmp, baseHolder: baseHolder)
+                } else { return nil }
             } else {
                 processed = AdobeColorPipeline.shared.process(image: targetBase, cameraModel: cameraModel, xmp: xmp, baseHolder: baseHolder)
             }
@@ -367,7 +374,7 @@ public final class RAWImageLoader: @unchecked Sendable {
             } else {
                 outputExtent = targetExtent
             }
-            let renderContext = contextOverride ?? (NativeHighlightsService.applies(holder: baseHolder, xmp: xmp) ? NativeHighlightsService.shared.renderContext : ciContext)
+            let renderContext = contextOverride ?? (usedNative ? NativeHighlightsService.shared.renderContext : ciContext)
             guard isCurrent() else { return nil }
             if let cgImage = renderContext.createCGImage(processed, from: outputExtent, format: .RGBA8, colorSpace: srgb, deferred: false) {
                 guard isCurrent(), !Task.isCancelled, baseHolder.highlightsSource?.isCurrent != false else { return nil }

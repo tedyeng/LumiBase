@@ -392,18 +392,23 @@ public enum LightcraftHighlightsKernel {
             float l = log2(y / 0.18);
             float base = ab.r * l + ab.g;
             
-            // Lightcraft local highlights on edge-preserving base:
-            // Attenuates large-scale illumination while leaving micro-contrast (c / 2^base) 100% intact
-            float wh = smoothstep(0.5, 3.2, base);
+            // HARNESS VARIANT (b): gate the attenuation by the pixel's OWN luminance
+            // as well as the local base, and start the base ramp higher. A dark pixel
+            // beside a bright area is not a highlight and must not be attenuated.
+            float whBase = smoothstep(1.2, 3.2, base);
+            float whSelf = smoothstep(0.65, 0.95, y);
+            float wh = whBase * whSelf;
             float delta = hl * 1.7 * wh;
             vec3 c_toned = c * exp2(delta);
-            
-            // Lightcraft extended Reinhard tonemap with white point wl = 0.18 * 2^2.9 = 1.343
+
+            // HARNESS VARIANT (c): scope the Reinhard shoulder to highlights;
+            // outside them the ratio blends to 1 (identity) instead of re-toning
+            // the whole frame.
             float yt = max(dot(c_toned, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
             float wl = 0.18 * pow(2.0, 2.9);
             float o = yt * (1.0 + yt / (wl * wl)) / (1.0 + yt);
             o = min(o, 1.0);
-            vec3 d = c_toned * (o / yt);
+            vec3 d = c_toned * mix(1.0, o / yt, whSelf);
             
             // Specular desaturation & gamut map (real camera highlight bleaching):
             float mx = max(d.r, max(d.g, d.b));

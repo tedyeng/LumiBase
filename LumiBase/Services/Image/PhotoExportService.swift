@@ -199,10 +199,15 @@ public final class PhotoExportService: @unchecked Sendable {
             } else {
                 nativeImage = NativeHighlightsService.shared.image(source: recipe, xmp: asset.xmp, cameraModel: asset.cameraMetadata.model, isFullRes: true, neutralDomain: .nativeRAWExport)
             }
-            guard let native = nativeImage else {
+            if let native = nativeImage {
+                processedCI = native
+            } else if NativeHighlightsService.shared.gateDeclined(source: recipe, xmp: asset.xmp, isFullRes: true) {
+                // Clipping gate: nothing in the frame is actually clipped, so
+                // the native path declined; export via the normal pipeline.
+                processedCI = AdobeColorPipeline.shared.process(image: sourceCI, cameraModel: asset.cameraMetadata.model, xmp: asset.xmp, baseHolder: exportBaseHolder)
+            } else {
                 throw ExportError.failedToRenderImage("Highlights require a current source and off-main render; preparation was cancelled or failed")
             }
-            processedCI = native
         } else {
             processedCI = AdobeColorPipeline.shared.process(image: sourceCI, cameraModel: asset.cameraMetadata.model, xmp: asset.xmp, baseHolder: exportBaseHolder)
         }
