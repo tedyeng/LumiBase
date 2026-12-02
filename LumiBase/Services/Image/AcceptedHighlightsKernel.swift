@@ -389,32 +389,32 @@ public enum LightcraftHighlightsKernel {
             return vec4(a, mi - a * mi, 0.0, 1.0);
         }
     """)
-    
+
     private static let applyKernel = CIColorKernel(source: """
         kernel vec4 lhApply(__sample s, __sample ab, float hl) {
             vec3 c = max(s.rgb, vec3(0.0));
             float y = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
             float l = log2(y / 0.18);
-            float base = ab.r * l + ab.g;
-            
-            // HARNESS VARIANT (b): gate the attenuation by the pixel's OWN luminance
-            // as well as the local base, and start the base ramp higher. A dark pixel
-            // beside a bright area is not a highlight and must not be attenuated.
-            float whBase = smoothstep(1.2, 3.2, base);
-            float whSelf = smoothstep(0.65, 0.95, y);
-            float wh = whBase * whSelf;
+            // The attenuation gate is a pure function of the pixel's OWN
+            // luminance — a tone curve. Any spatial field in the gate
+            // (guided base, blurred luminance) gives equal-luminance
+            // pixels different gains depending on neighborhood, which is
+            // what drew foliage-scale color blocks and outlines at 100%
+            // (DSC02147 window exterior). The guided field (ab) is no
+            // longer used for gating.
+            float wh = smoothstep(1.5, 3.5, l);
             float delta = hl * 1.7 * wh;
             vec3 c_toned = c * exp2(delta);
 
-            // HARNESS VARIANT (c): scope the Reinhard shoulder to highlights;
-            // outside them the ratio blends to 1 (identity) instead of re-toning
-            // the whole frame.
+            // Reinhard shoulder scoped to highlights by the same gate;
+            // outside them the ratio blends to 1 (identity) instead of
+            // re-toning the whole frame.
             float yt = max(dot(c_toned, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
             float wl = 0.18 * pow(2.0, 3.25);
             float o = yt * (1.0 + yt / (wl * wl)) / (1.0 + yt);
             o = min(o, 1.0);
-            vec3 d = c_toned * mix(1.0, o / yt, whSelf);
-            
+            vec3 d = c_toned * mix(1.0, o / yt, wh);
+
             // Specular desaturation & gamut map (real camera highlight bleaching):
             float mx = max(d.r, max(d.g, d.b));
             if (mx > 1.0) {
