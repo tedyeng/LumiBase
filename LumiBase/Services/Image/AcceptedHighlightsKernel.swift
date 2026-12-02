@@ -360,9 +360,14 @@ enum AcceptedHighlightsKernel {
 /// and applies an extended filmic Reinhard tonemap with specular highlight roll-off.
 public enum LightcraftHighlightsKernel {
     private static let blendKernel = CIColorKernel(source: """
-        kernel vec4 hdrBlend(__sample ev0, __sample ev2) {
-            float y0 = dot(ev0.rgb, vec3(0.2126, 0.7152, 0.0722));
-            float t = smoothstep(0.65, 0.95, y0);
+        kernel vec4 hdrBlend(__sample ev0, __sample ev2, __sample blog) {
+            // Blend factor from the BLURRED log-luminance of EV0, not the
+            // per-pixel luminance: leaf/mountain texture makes y0 jump
+            // across the 0.65-0.95 band pixel by pixel, so a per-pixel factor
+            // mixes washed-out EV0 with saturated EV-2 in a mottled pattern
+            // (flat color blocks) and rings every bright patch (outlines).
+            // blog.r is log2(y0 / 0.18): y0 0.65 -> 1.85, y0 0.95 -> 2.40.
+            float t = smoothstep(1.85, 2.40, blog.r);
             vec3 linearHDR = mix(ev0.rgb, ev2.rgb * 4.0, t);
             return vec4(linearHDR, 1.0);
         }
@@ -443,8 +448,17 @@ public enum LightcraftHighlightsKernel {
     public static func prepare(ev0: CIImage, ev2: CIImage) -> Field? {
         guard let blendKernel, let packKernel, let coeffsKernel else { return nil }
         let extent = ev0.extent
-        guard !extent.isInfinite, !extent.isEmpty,
-              let hdr = blendKernel.apply(extent: extent, arguments: [ev0, ev2]) else { return nil }
+        guard !extent.isInfinite, !extent.isEmpty else { return nil }
+        let longEdge0 = max(extent.width, extent.height)
+        // Blurred log-luminance of EV0 as the blend mask (see hdrBlend):
+        // smooth at the scale of leaf/mountain texture, still following
+        // large-scale edges such as the window frame.
+        let blendSigma = max(4.0, 0.004 * Double(longEdge0))
+        guard let logLum0 = packKernel.apply(extent: extent, arguments: [ev0]) else { return nil }
+        let blog = logLum0.clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blendSigma])
+            .cropped(to: extent)
+        guard let hdr = blendKernel.apply(extent: extent, arguments: [ev0, ev2, blog]) else { return nil }
         
         let longEdge = max(extent.width, extent.height)
         let scale = min(1.0, 1024.0 / longEdge)
