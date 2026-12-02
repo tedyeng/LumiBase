@@ -244,6 +244,10 @@ final class NativeHighlightsService: @unchecked Sendable {
         endpointDecodes += 1
         stateLock.unlock()
         guard let raw = CIRAWFilter(imageURL: source.url) else { return nil }
+        // Adobe WB calibration for DNGs (see RAWImageLoader): travels with
+        // the endpoint holder; the develop stage applies the correction.
+        let wbCalibration = source.url.pathExtension.lowercased() == "dng"
+            ? DNGDCPColorService.adobeWBCalibration(url: source.url, cirawTemperature: raw.neutralTemperature) : nil
         let defaultTemp = raw.neutralTemperature
         let defaultTint = raw.neutralTint
         let temperature = xmp.temperature.flatMap { $0 > 0 ? Float($0) : nil } ?? defaultTemp
@@ -262,9 +266,11 @@ final class NativeHighlightsService: @unchecked Sendable {
         guard let out = raw.outputImage else { return nil }
         let holder = BaseImageHolder(full: out, display: out, interactive: out,
             fullExtent: out.extent, displayExtent: out.extent, interactiveExtent: out.extent,
-            baseTemperature: temperature, baseTint: tint, baseExposure: metadataExposure, isRaw: true,
+            baseTemperature: wbCalibration?.temperature ?? temperature,
+            baseTint: wbCalibration?.tint ?? tint, baseExposure: metadataExposure, isRaw: true,
             linearDNGShadowComp: source.url.pathExtension.lowercased() == "dng"
-                ? DNGDCPColorService.linearDNGShadowCompensation(url: source.url) : 0)
+                ? DNGDCPColorService.linearDNGShadowCompensation(url: source.url) : 0,
+            wbCorrection: wbCalibration?.correction)
         guard !Task.isCancelled, source.isCurrent else { return nil }
         stateLock.lock(); defer { stateLock.unlock() }
         guard ticket == generation else { return nil }

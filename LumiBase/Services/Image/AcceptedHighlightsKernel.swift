@@ -405,7 +405,7 @@ public enum LightcraftHighlightsKernel {
             // outside them the ratio blends to 1 (identity) instead of re-toning
             // the whole frame.
             float yt = max(dot(c_toned, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
-            float wl = 0.18 * pow(2.0, 2.9);
+            float wl = 0.18 * pow(2.0, 3.25);
             float o = yt * (1.0 + yt / (wl * wl)) / (1.0 + yt);
             o = min(o, 1.0);
             vec3 d = c_toned * mix(1.0, o / yt, whSelf);
@@ -416,6 +416,14 @@ public enum LightcraftHighlightsKernel {
                 float t = clamp((mx - 1.0) / max(mx - o, 1e-6), 0.0, 1.0);
                 d = mix(d, vec3(o), t);
             }
+            // ACR-style highlight desaturation: the recovered highlights carry
+            // midtone saturation transplanted from the -2EV endpoint decode,
+            // which reads as neon color steps near white (window exteriors).
+            // Roll saturation off as the pixel's own luminance approaches
+            // white, the way PV2012's highlight rolloff does.
+            float ld = dot(d, vec3(0.2126, 0.7152, 0.0722));
+            float hDesat = smoothstep(0.35, 1.0, ld) * 1.0;
+            d = mix(d, vec3(ld), hDesat);
             return vec4(clamp(d, 0.0, 1.0), 1.0);
         }
     """)

@@ -44,6 +44,20 @@ public final class AdobeColorPipeline: Sendable {
             current = LinearDNGShadowCompKernel.apply(image: current, strength: Float(comp))
         }
 
+        // Adobe WB correction for CIRAWFilter-rendered DNGs: re-neutralizes
+        // the decode from the file's embedded-matrix white to the Adobe DCP
+        // white (see DNGDCPColorService.adobeWBCalibration). The holder's
+        // baseTemperature/baseTint already carry the Adobe values, so the
+        // WB delta stage below composes on top of the corrected pixels.
+        if isRaw, let corr = baseHolder?.wbCorrection, corr.count == 9 {
+            current = current.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: CGFloat(corr[0]), y: CGFloat(corr[1]), z: CGFloat(corr[2]), w: 0),
+                "inputGVector": CIVector(x: CGFloat(corr[3]), y: CGFloat(corr[4]), z: CGFloat(corr[5]), w: 0),
+                "inputBVector": CIVector(x: CGFloat(corr[6]), y: CGFloat(corr[7]), z: CGFloat(corr[8]), w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            ])
+        }
+
         if isRaw && PerformanceSettings.currentRAWPipelineEngine == .darkroom && !useAdvancedRAWHighlights {
             return processDarkroom(image: current, xmp: xmp, cal: cal)
         }

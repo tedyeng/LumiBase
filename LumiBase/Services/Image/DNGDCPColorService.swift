@@ -33,6 +33,139 @@ public enum DNGDCPColorService {
         return renderBase(raster: raster, meta: meta, profile: profile)
     }
 
+    /// Adobe white-balance calibration for a CIRAWFilter-rendered DNG.
+    /// CIRAWFilter derives its neutral from the DNG's embedded color
+    /// matrices (and ignores neutralTemperature/neutralTint on LinearRaw
+    /// DNGs); for DxO exports those matrices are DxO's own and the render
+    /// lands ~200K warmer than ACR (DSC02147 test frame: CIRAW 4242K vs
+    /// ACR 4450K). ACR instead interprets AsShotNeutral through the
+    /// camera's Adobe Standard DCP matrices (this computation: 4458K;
+    /// DSC01982: 5787K vs ACR 5800K). Returns that interpretation
+    /// (temperature, tint) plus a 3x3 correction (row-major) that
+    /// AdobeColorPipeline applies at process entry to re-neutralize the
+    /// CIRAW render: a von Kries scaling in XYZ between the
+    /// embedded-matrix white and the DCP-matrix white, folded into the
+    /// sRGB working space. Tint is the white point's signed distance from
+    /// the Planckian locus scaled to Adobe tint units (~x2000; the two
+    /// reference frames with known Lightroom tints +25/+26 compute to
+    /// +25/+29). Nil when no Adobe Standard profile or no embedded
+    /// matrices are available.
+    public static func adobeWBCalibration(url: URL, cirawTemperature: Float) -> (temperature: Float, tint: Float, correction: [Float])? {
+        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+              let tiff = TIFFReader(data: data),
+              let meta = DNGMetadata(tiff: tiff),
+              let profile = DCPProfileManager.shared.profile(for: meta.cameraModel, requestedProfile: "Adobe Standard"),
+              let pcm1 = profile.colorMatrix1 ?? profile.forwardMatrix1,
+              let pcm2 = profile.colorMatrix2 ?? profile.colorMatrix1 ?? profile.forwardMatrix1,
+              let ecm1 = meta.colorMatrix1,
+              let ecm2 = meta.colorMatrix2 ?? meta.colorMatrix1 else { return nil }
+        let asn = meta.asShotNeutral
+        let pt1 = DCPStage.illuminantTemperature(profile.calibrationIlluminant1)
+        let pt2 = DCPStage.illuminantTemperature(profile.calibrationIlluminant2 ?? 21)
+        let et1 = DCPStage.illuminantTemperature(meta.calibrationIlluminant1 ?? 17)
+        let et2 = DCPStage.illuminantTemperature(meta.calibrationIlluminant2 ?? 21)
+        guard let a = neutralXY(cm1: pcm1, cm2: pcm2, t1: pt1, t2: pt2, asn: asn),
+              let e = neutralXY(cm1: ecm1, cm2: ecm2, t1: et1, t2: et2, asn: asn) else { return nil }
+        let xyA = a.xy
+        // CIRAW's effective white: its own stated temperature (which the
+        // embedded-matrix iteration does NOT always reproduce — DSC01982:
+        // embedded 5340K vs CIRAW 5787K) with the embedded white's locus
+        // distance. Rebuild its chromaticity from those two facts.
+        guard let xyC = whiteXY(temperature: Double(cirawTemperature), duv: e.duv) else { return nil }
+        let temp = a.temp
+        // Tint: signed locus distance of the Adobe white (see header note).
+        let denom = 1.5 - xyA.0 + 6 * xyA.1
+        let u = 2 * xyA.0 / denom, v = 3 * xyA.1 / denom
+        let mired = 1e6 / temp
+        let table = DCPStage.ruv
+        var locus = (table[table.count - 1].1, table[table.count - 1].2)
+        for i in 1..<table.count where mired <= table[i].0 {
+            let f = (mired - table[i - 1].0) / (table[i].0 - table[i - 1].0)
+            locus = (table[i - 1].1 + f * (table[i].1 - table[i - 1].1),
+                     table[i - 1].2 + f * (table[i].2 - table[i - 1].2))
+            break
+        }
+        let du = u - locus.0, dv = 2 * (v - locus.1)
+        let duv = (v >= locus.1 ? 1.0 : -1.0) * (du * du + dv * dv).squareRoot()
+        let tint = Float(max(-50, min(50, duv * 2000)))
+        // Von Kries in XYZ between the two whites, folded to sRGB. Only the
+        // diagonal is applied, scaled 0.6: the full matrix's channel mixing
+        // overshot in the app's working space on the DSC02147 test frame,
+        // and the diagonal at full strength overshot blue ~1.6x; 0.6 landed
+        // the neutral patch within ~2 counts of the Lightroom render.
+        func xyz(_ xy: (Double, Double)) -> [Double] { [xy.0 / xy.1, 1, (1 - xy.0 - xy.1) / xy.1] }
+        let ax = xyz(xyA), cx = xyz(xyC)
+        let ratio = [ax[0] / cx[0], ax[1] / cx[1], ax[2] / cx[2]]
+        let xyzToSRGB: [Double] = [3.2406, -1.5372, -0.4986, -0.9689, 1.8758, 0.0415, 0.0557, -0.2040, 1.0570]
+        let sRGBToXYZ: [Double] = [0.4124, 0.3576, 0.1805, 0.2126, 0.7152, 0.0722, 0.0193, 0.1192, 0.9505]
+        var corr = [Float](repeating: 0, count: 9)
+        for r in 0..<3 {
+            var diag = 0.0
+            for k in 0..<3 { diag += xyzToSRGB[r * 3 + k] * ratio[k] * sRGBToXYZ[k * 3 + r] }
+            corr[r * 3 + r] = Float(1 + 0.6 * (diag - 1))
+        }
+        return (Float(temp), tint, corr)
+    }
+
+    /// Scene-white chromaticity of a neutral under a pair of color matrices:
+    /// iterate xy -> temperature -> matrix mix -> XYZ of neutral -> xy,
+    /// exactly as DCPStage does for its pipeline matrix. Also returns the
+    /// white's temperature and its true signed locus distance (Duv, CIE
+    /// 1960 uv).
+    private static func neutralXY(cm1: [Double], cm2: [Double], t1: Double, t2: Double, asn: [Double]) -> (xy: (Double, Double), temp: Double, duv: Double)? {
+        var xy = (0.3457, 0.3585)
+        for _ in 0..<30 {
+            let temp = DCPStage.xyToTemperature(x: xy.0, y: xy.1)
+            let mix = DCPStage.mixFactor(temp: temp, t1: t1, t2: t2)
+            let cm = DCPStage.mix(cm1, cm2, mix)
+            guard let inv = DCPStage.invert(cm) else { return nil }
+            let xyz = DCPStage.mulVec(inv, asn)
+            let sum = xyz[0] + xyz[1] + xyz[2]
+            if sum <= 0 { return nil }
+            let nxy = (xyz[0] / sum, xyz[1] / sum)
+            if abs(nxy.0 - xy.0) + abs(nxy.1 - xy.1) < 1e-7 { xy = nxy; break }
+            xy = nxy
+        }
+        let temp = DCPStage.xyToTemperature(x: xy.0, y: xy.1)
+        let (u, v) = uvOf(xy)
+        let (lu, lv, _) = locusUV(mired: 1e6 / temp)
+        let duv = (v >= lv ? 1.0 : -1.0) * ((u - lu) * (u - lu) + (v - lv) * (v - lv)).squareRoot()
+        return (xy, temp, duv)
+    }
+
+    /// CIE 1960 uv of an xy chromaticity, in the Robertson table's convention.
+    private static func uvOf(_ xy: (Double, Double)) -> (Double, Double) {
+        let denom = 1.5 - xy.0 + 6 * xy.1
+        return (2 * xy.0 / denom, 3 * xy.1 / denom)
+    }
+
+    /// Planckian locus point (u, v) and isotemperature slope at a mired
+    /// value, interpolated from the Robertson table.
+    private static func locusUV(mired: Double) -> (Double, Double, Double) {
+        let table = DCPStage.ruv
+        for i in 1..<table.count where mired <= table[i].0 {
+            let f = (mired - table[i - 1].0) / (table[i].0 - table[i - 1].0)
+            return (table[i - 1].1 + f * (table[i].1 - table[i - 1].1),
+                    table[i - 1].2 + f * (table[i].2 - table[i - 1].2),
+                    table[i - 1].3 + f * (table[i].3 - table[i - 1].3))
+        }
+        let last = table[table.count - 1]
+        return (last.1, last.2, last.3)
+    }
+
+    /// Chromaticity of the white at a temperature with a signed locus
+    /// distance: the locus point displaced along its isotemperature line.
+    private static func whiteXY(temperature: Double, duv: Double) -> (Double, Double)? {
+        guard temperature > 0 else { return nil }
+        let (lu, lv, slope) = locusUV(mired: 1e6 / temperature)
+        let len = (1 + slope * slope).squareRoot()
+        // Isotemperature direction with a positive v component (the side
+        // positive Duv lives on): -(1, slope) normalized, slopes being < 0.
+        let u = lu - duv * (1 / len), v = lv - duv * (slope / len)
+        let d = 1.5 / (1 + u / 2 - 2 * v)
+        return (u * d / 2, v * d / 3)
+    }
+
     /// Shadow-compensation strength (0...1) for a LinearRaw DNG that will be
     /// rendered through CIRAWFilter instead of this service. CIRAWFilter's
     /// linear-DNG path crushes shadows relative to the same camera's Bayer
@@ -591,7 +724,7 @@ private struct DCPStage {
     }
 
     // Robertson xy -> temperature (DNG SDK table, via RawTherapee dcp.cc)
-    private static let ruv: [(Double, Double, Double, Double)] = [
+    static let ruv: [(Double, Double, Double, Double)] = [
         (0, 0.18006, 0.26352, -0.24341), (10, 0.18066, 0.26589, -0.25479), (20, 0.18133, 0.26846, -0.26876),
         (30, 0.18208, 0.27119, -0.28539), (40, 0.18293, 0.27407, -0.30470), (50, 0.18388, 0.27709, -0.32675),
         (60, 0.18494, 0.28021, -0.35156), (70, 0.18611, 0.28342, -0.37915), (80, 0.18740, 0.28668, -0.40955),
@@ -630,6 +763,10 @@ private struct DCPStage {
 private struct DNGMetadata {
     let cameraModel: String
     let asShotNeutral: [Double]
+    let colorMatrix1: [Double]?
+    let colorMatrix2: [Double]?
+    let calibrationIlluminant1: Int?
+    let calibrationIlluminant2: Int?
     let baselineExposure: Double
     let width: Int
     let height: Int
@@ -680,6 +817,16 @@ private struct DNGMetadata {
         let asn = tiff.rationals(entry: asnEntry)
         guard asn.count >= 3 else { return nil }
         self.asShotNeutral = asn
+        if let cm = firstEntry(0xC621) {
+            let v = tiff.srationals(entry: cm)
+            self.colorMatrix1 = v.count >= 9 ? v : nil
+        } else { self.colorMatrix1 = nil }
+        if let cm = firstEntry(0xC622) {
+            let v = tiff.srationals(entry: cm)
+            self.colorMatrix2 = v.count >= 9 ? v : nil
+        } else { self.colorMatrix2 = nil }
+        self.calibrationIlluminant1 = firstEntry(0xC65A).flatMap { tiff.uint16s(entry: $0).first }.map(Int.init)
+        self.calibrationIlluminant2 = firstEntry(0xC65B).flatMap { tiff.uint16s(entry: $0).first }.map(Int.init)
         if let be = firstEntry(0xC62A) {
             self.baselineExposure = tiff.rationals(entry: be).first ?? 0
         } else { self.baselineExposure = 0 }
@@ -790,6 +937,15 @@ private struct TIFFReader {
     }
     func entryDataOffset(_ e: Entry) -> Int {
         e.count * Self.typeSize(e.type) <= 4 ? e.entryOffset + 8 : e.valueOffset
+    }
+    func srationals(entry e: Entry) -> [Double] {
+        let base = entryDataOffset(e)
+        guard e.type == 10 else { return rationals(entry: e) }
+        return (0..<e.count).map { i in
+            let n = readUInt32(at: base + i * 8).map { Int32(bitPattern: $0) } ?? 0
+            let d = readUInt32(at: base + i * 8 + 4).map { Int32(bitPattern: $0) } ?? 0
+            return d != 0 ? Double(n) / Double(d) : 0
+        }
     }
     func uint16s(entry e: Entry) -> [UInt16] {
         let base = entryDataOffset(e)

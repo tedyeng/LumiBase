@@ -76,6 +76,12 @@ public struct BaseImageHolder: @unchecked Sendable {
     /// DNGs, derived by the loader from the file's BaselineExposure and applied
     /// by AdobeColorPipeline at process entry. 0 = no compensation.
     public var linearDNGShadowComp: Double = 0
+    /// White-balance correction (3x3, row-major) for CIRAWFilter-rendered
+    /// DNGs, from DNGDCPColorService.adobeWBCalibration: re-neutralizes the
+    /// decode from the file's embedded-matrix white to the Adobe DCP white.
+    /// Applied by AdobeColorPipeline at process entry. When set, the
+    /// holder's baseTemperature/baseTint carry the Adobe values.
+    public var wbCorrection: [Float]? = nil
 }
 
 /// High-resolution RAW and raster image loader for Loupe view
@@ -161,6 +167,7 @@ public final class RAWImageLoader: @unchecked Sendable {
                     var supportsNativeInspection = !isRaw
                     var baseTemp: Float? = nil
                     var baseTint: Float? = nil
+                    var wbCalibration: (temperature: Float, tint: Float, correction: [Float])? = nil
                     var baseExp: Float? = nil
                     var usedDCPColorPipeline = false
 
@@ -180,6 +187,15 @@ public final class RAWImageLoader: @unchecked Sendable {
                     // 1. Try CIRAWFilter for Apple RAW engine
                     if isRaw, baseCIImage == nil {
                         if let rawFilter = CIRAWFilter(imageURL: url) {
+                            // Adobe WB calibration for DNGs: CIRAW's neutral
+                            // follows the file's embedded matrices (DxO's own
+                            // on DxO linear DNGs, ~200K warm vs ACR) and the
+                            // filter ignores neutral overrides on LinearRaw
+                            // files, so the correction travels with the holder
+                            // and is applied by the develop stage instead.
+                            if pathExtension == "dng" {
+                                wbCalibration = DNGDCPColorService.adobeWBCalibration(url: url, cirawTemperature: rawFilter.neutralTemperature)
+                            }
                             // Pass native RAW decode parameters
                             let defaultTemp = rawFilter.neutralTemperature
                             let defaultTint = rawFilter.neutralTint
@@ -292,15 +308,16 @@ public final class RAWImageLoader: @unchecked Sendable {
                         fullExtent: fullExtent,
                         displayExtent: displayExtent,
                         interactiveExtent: interactiveExtent,
-                        baseTemperature: baseTemp,
-                        baseTint: baseTint,
+                        baseTemperature: wbCalibration?.temperature ?? baseTemp,
+                        baseTint: wbCalibration?.tint ?? baseTint,
                         baseExposure: baseExp,
                         isRaw: isRaw,
                         supportsNativeInspection: supportsNativeInspection,
                         highlightsSource: supportsNativeInspection && isRaw && !usedDCPColorPipeline ? HighlightsSourceRecipe(url: url) : nil,
                         isDCPBase: usedDCPColorPipeline,
                         linearDNGShadowComp: (!usedDCPColorPipeline && pathExtension == "dng")
-                            ? DNGDCPColorService.linearDNGShadowCompensation(url: url) : 0
+                            ? DNGDCPColorService.linearDNGShadowCompensation(url: url) : 0,
+                        wbCorrection: wbCalibration?.correction
                     )
             
                     guard !cancellation.isCancelled else { return nil }

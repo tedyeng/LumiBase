@@ -74,6 +74,10 @@ public final class PhotoExportService: @unchecked Sendable {
         var exportBaseHolder: BaseImageHolder? = nil
         if asset.isRaw {
             if let rawFilter = CIRAWFilter(imageURL: asset.fileURL) {
+                // Adobe WB calibration for DNGs (see RAWImageLoader): travels
+                // with the export holder; the develop stage applies it.
+                let wbCalibration = asset.fileURL.pathExtension.lowercased() == "dng"
+                    ? DNGDCPColorService.adobeWBCalibration(url: asset.fileURL, cirawTemperature: rawFilter.neutralTemperature) : nil
                 let defaultTemp = rawFilter.neutralTemperature
                 let defaultTint = rawFilter.neutralTint
                 
@@ -103,10 +107,11 @@ public final class PhotoExportService: @unchecked Sendable {
                             fullExtent: out.extent,
                             displayExtent: out.extent,
                             interactiveExtent: out.extent,
-                            baseTemperature: decodedTemp,
-                            baseTint: decodedTint,
+                            baseTemperature: wbCalibration?.temperature ?? decodedTemp,
+                            baseTint: wbCalibration?.tint ?? decodedTint,
                             baseExposure: 0.0,
-                            isRaw: true
+                            isRaw: true,
+                            wbCorrection: wbCalibration?.correction
                         )
                     }
                 } else {
@@ -147,10 +152,11 @@ public final class PhotoExportService: @unchecked Sendable {
                             fullExtent: out.extent,
                             displayExtent: out.extent,
                             interactiveExtent: out.extent,
-                            baseTemperature: decodedTemp,
-                            baseTint: decodedTint,
+                            baseTemperature: wbCalibration?.temperature ?? decodedTemp,
+                            baseTint: wbCalibration?.tint ?? decodedTint,
                             baseExposure: ev,
-                            isRaw: true
+                            isRaw: true,
+                            wbCorrection: wbCalibration?.correction
                         )
                     }
                 }
