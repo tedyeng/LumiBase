@@ -391,7 +391,7 @@ public enum LightcraftHighlightsKernel {
     """)
 
     private static let applyKernel = CIColorKernel(source: """
-        kernel vec4 lhApply(__sample s, __sample ab, __sample low, float hl) {
+        kernel vec4 lhApply(__sample s, __sample ab, float hl) {
             vec3 c = max(s.rgb, vec3(0.0));
             float y = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
             float l = log2(y / 0.18);
@@ -403,15 +403,6 @@ public enum LightcraftHighlightsKernel {
             // (DSC02147 window exterior). The guided field (ab) is no
             // longer used for gating.
             float wh = smoothstep(1.5, 3.5, l);
-            // Low-frequency pull: some sources (DxO linear DNGs) store the
-            // bright exterior in a handful of levels at the top of the
-            // range, so the recovered highlights carry coarse flat patches
-            // whose boundaries read as blocks. Pulling each highlight
-            // pixel's luminance partway toward the large-sigma local mean
-            // (in log space, chroma ratios preserved) shrinks the patch
-            // boundary steps toward the haze-like rolloff ACR produces.
-            float yl = max(dot(max(low.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)), 1e-6);
-            c = c * exp2(log2(yl / y) * (wh * 0.6));
             float delta = hl * 1.7 * wh;
             vec3 c_toned = c * exp2(delta);
 
@@ -445,15 +436,11 @@ public enum LightcraftHighlightsKernel {
     public struct Field: Sendable {
         public let hdrImage: CIImage
         public let meanABImage: CIImage
-        /// Large-sigma Gaussian of the HDR; lhApply pulls highlight luminance
-        /// partway toward it (low-frequency flattening of coarse sources).
-        public let hdrLowImage: CIImage
         public let extent: CGRect
-
-        public init(hdrImage: CIImage, meanABImage: CIImage, hdrLowImage: CIImage, extent: CGRect) {
+        
+        public init(hdrImage: CIImage, meanABImage: CIImage, extent: CGRect) {
             self.hdrImage = hdrImage
             self.meanABImage = meanABImage
-            self.hdrLowImage = hdrLowImage
             self.extent = extent
         }
     }
@@ -472,9 +459,6 @@ public enum LightcraftHighlightsKernel {
             .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blendSigma])
             .cropped(to: extent)
         guard let hdr = blendKernel.apply(extent: extent, arguments: [ev0, ev2, blog]) else { return nil }
-        let hdrLow = hdr.clampedToExtent()
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: max(longEdge0 * 0.005, 4.0)])
-            .cropped(to: extent)
         
         let longEdge = max(extent.width, extent.height)
         let scale = min(1.0, 1024.0 / longEdge)
@@ -497,12 +481,12 @@ public enum LightcraftHighlightsKernel {
             .transformed(by: CGAffineTransform(scaleX: 1.0 / scale, y: 1.0 / scale))
             .cropped(to: extent)
             
-        return Field(hdrImage: hdr, meanABImage: meanAB, hdrLowImage: hdrLow, extent: extent)
+        return Field(hdrImage: hdr, meanABImage: meanAB, extent: extent)
     }
-
+    
     public static func apply(field: Field, hlFactor: Float) -> CIImage? {
         guard let applyKernel else { return nil }
-        return applyKernel.apply(extent: field.extent, arguments: [field.hdrImage, field.meanABImage, field.hdrLowImage, hlFactor])
+        return applyKernel.apply(extent: field.extent, arguments: [field.hdrImage, field.meanABImage, hlFactor])
     }
 }
 
