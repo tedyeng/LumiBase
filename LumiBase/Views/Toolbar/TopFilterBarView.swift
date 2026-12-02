@@ -17,7 +17,7 @@ public struct TopFilterBarView: View {
                 .help("Switch Workspace: Library (G) / Develop (D)")
                 Spacer()
             }
-            HStack(spacing: 10) {
+            WrappingToolbarLayout(spacing: 8) {
                 // Search Input
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")

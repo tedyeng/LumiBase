@@ -5,7 +5,7 @@ public struct BottomControlsBarView: View {
     @ObservedObject var appState: AppState
     
     public var body: some View {
-        HStack(spacing: 16) {
+        WrappingToolbarLayout(spacing: 16) {
             
             // View Mode Switcher: Grid (G) vs Loupe (E)
             HStack(spacing: 2) {

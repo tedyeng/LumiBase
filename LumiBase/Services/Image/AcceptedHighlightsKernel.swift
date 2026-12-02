@@ -360,9 +360,14 @@ enum AcceptedHighlightsKernel {
 /// and applies an extended filmic Reinhard tonemap with specular highlight roll-off.
 public enum LightcraftHighlightsKernel {
     private static let blendKernel = CIColorKernel(source: """
-        kernel vec4 hdrBlend(__sample ev0, __sample ev2) {
-            float y0 = dot(ev0.rgb, vec3(0.2126, 0.7152, 0.0722));
-            float t = smoothstep(0.65, 0.95, y0);
+        kernel vec4 hdrBlend(__sample ev0, __sample ev2, __sample blog) {
+            // Blend factor from the BLURRED log-luminance of EV0, not the
+            // per-pixel luminance: leaf/mountain texture makes y0 jump
+            // across the 0.65-0.95 band pixel by pixel, so a per-pixel factor
+            // mixes washed-out EV0 with saturated EV-2 in a mottled pattern
+            // (flat color blocks) and rings every bright patch (outlines).
+            // blog.r is log2(y0 / 0.18): y0 0.65 -> 1.85, y0 0.95 -> 2.40.
+            float t = smoothstep(1.85, 2.40, blog.r);
             vec3 linearHDR = mix(ev0.rgb, ev2.rgb * 4.0, t);
             return vec4(linearHDR, 1.0);
         }
@@ -384,33 +389,46 @@ public enum LightcraftHighlightsKernel {
             return vec4(a, mi - a * mi, 0.0, 1.0);
         }
     """)
-    
+
     private static let applyKernel = CIColorKernel(source: """
         kernel vec4 lhApply(__sample s, __sample ab, float hl) {
             vec3 c = max(s.rgb, vec3(0.0));
             float y = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
             float l = log2(y / 0.18);
-            float base = ab.r * l + ab.g;
-            
-            // Lightcraft local highlights on edge-preserving base:
-            // Attenuates large-scale illumination while leaving micro-contrast (c / 2^base) 100% intact
-            float wh = smoothstep(0.5, 3.2, base);
+            // The attenuation gate is a pure function of the pixel's OWN
+            // luminance — a tone curve. Any spatial field in the gate
+            // (guided base, blurred luminance) gives equal-luminance
+            // pixels different gains depending on neighborhood, which is
+            // what drew foliage-scale color blocks and outlines at 100%
+            // (DSC02147 window exterior). The guided field (ab) is no
+            // longer used for gating.
+            float wh = smoothstep(1.5, 3.5, l);
             float delta = hl * 1.7 * wh;
             vec3 c_toned = c * exp2(delta);
-            
-            // Lightcraft extended Reinhard tonemap with white point wl = 0.18 * 2^2.9 = 1.343
+
+            // Reinhard shoulder scoped to highlights by the same gate;
+            // outside them the ratio blends to 1 (identity) instead of
+            // re-toning the whole frame.
             float yt = max(dot(c_toned, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
-            float wl = 0.18 * pow(2.0, 2.9);
+            float wl = 0.18 * pow(2.0, 3.25);
             float o = yt * (1.0 + yt / (wl * wl)) / (1.0 + yt);
             o = min(o, 1.0);
-            vec3 d = c_toned * (o / yt);
-            
+            vec3 d = c_toned * mix(1.0, o / yt, wh);
+
             // Specular desaturation & gamut map (real camera highlight bleaching):
             float mx = max(d.r, max(d.g, d.b));
             if (mx > 1.0) {
                 float t = clamp((mx - 1.0) / max(mx - o, 1e-6), 0.0, 1.0);
                 d = mix(d, vec3(o), t);
             }
+            // ACR-style highlight desaturation: the recovered highlights carry
+            // midtone saturation transplanted from the -2EV endpoint decode,
+            // which reads as neon color steps near white (window exteriors).
+            // Roll saturation off as the pixel's own luminance approaches
+            // white, the way PV2012's highlight rolloff does.
+            float ld = dot(d, vec3(0.2126, 0.7152, 0.0722));
+            float hDesat = smoothstep(0.35, 1.0, ld) * 1.0;
+            d = mix(d, vec3(ld), hDesat);
             return vec4(clamp(d, 0.0, 1.0), 1.0);
         }
     """)
@@ -430,8 +448,17 @@ public enum LightcraftHighlightsKernel {
     public static func prepare(ev0: CIImage, ev2: CIImage) -> Field? {
         guard let blendKernel, let packKernel, let coeffsKernel else { return nil }
         let extent = ev0.extent
-        guard !extent.isInfinite, !extent.isEmpty,
-              let hdr = blendKernel.apply(extent: extent, arguments: [ev0, ev2]) else { return nil }
+        guard !extent.isInfinite, !extent.isEmpty else { return nil }
+        let longEdge0 = max(extent.width, extent.height)
+        // Blurred log-luminance of EV0 as the blend mask (see hdrBlend):
+        // smooth at the scale of leaf/mountain texture, still following
+        // large-scale edges such as the window frame.
+        let blendSigma = max(4.0, 0.004 * Double(longEdge0))
+        guard let logLum0 = packKernel.apply(extent: extent, arguments: [ev0]) else { return nil }
+        let blog = logLum0.clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blendSigma])
+            .cropped(to: extent)
+        guard let hdr = blendKernel.apply(extent: extent, arguments: [ev0, ev2, blog]) else { return nil }
         
         let longEdge = max(extent.width, extent.height)
         let scale = min(1.0, 1024.0 / longEdge)

@@ -24,6 +24,7 @@ public final class AdobeColorPipeline: Sendable {
         
         let isRaw = isRaw ?? (baseHolder?.isRaw ?? false)
         let hasDevelopEdits = xmp.hasDevelopEdits
+        let cal: DevelopCalibration = (baseHolder?.isDCPBase == true) ? .dcpBase : (isRaw ? .cirrawBase : .identity)
         
         // If non-raw without develop edits, passthrough untouched
         if !isRaw && !hasDevelopEdits {
@@ -31,17 +32,41 @@ public final class AdobeColorPipeline: Sendable {
         }
         
         let useAdvancedRAWHighlights = isRaw && NativeHighlightsService.isAdvancedEnabled(for: xmp) && ((xmp.highlights2012 ?? 0) < 0 || xmp.advancedRAWHighlightRecovery == true)
-        if isRaw && PerformanceSettings.currentRAWPipelineEngine == .darkroom && !useAdvancedRAWHighlights {
-            return processDarkroom(image: image, xmp: xmp)
-        }
-        
+
+        // LinearRaw DNG shadow compensation: CIRAWFilter renders linear DNGs
+        // with crushed shadows versus the same camera's Bayer rendering (no
+        // equivalent of the Bayer path's black-level / gain interpretation).
+        // The loader derived a strength from the file's BaselineExposure;
+        // apply the fitted lift to whichever base reached us (including the
+        // native-highlights re-render) before any develop step.
         var current = image
+        if isRaw, let comp = baseHolder?.linearDNGShadowComp, comp > 0.001 {
+            current = LinearDNGShadowCompKernel.apply(image: current, strength: Float(comp))
+        }
+
+        // Adobe WB correction for CIRAWFilter-rendered DNGs: re-neutralizes
+        // the decode from the file's embedded-matrix white to the Adobe DCP
+        // white (see DNGDCPColorService.adobeWBCalibration). The holder's
+        // baseTemperature/baseTint already carry the Adobe values, so the
+        // WB delta stage below composes on top of the corrected pixels.
+        if isRaw, let corr = baseHolder?.wbCorrection, corr.count == 9 {
+            current = current.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: CGFloat(corr[0]), y: CGFloat(corr[1]), z: CGFloat(corr[2]), w: 0),
+                "inputGVector": CIVector(x: CGFloat(corr[3]), y: CGFloat(corr[4]), z: CGFloat(corr[5]), w: 0),
+                "inputBVector": CIVector(x: CGFloat(corr[6]), y: CGFloat(corr[7]), z: CGFloat(corr[8]), w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            ])
+        }
+
+        if isRaw && PerformanceSettings.currentRAWPipelineEngine == .darkroom && !useAdvancedRAWHighlights {
+            return processDarkroom(image: current, xmp: xmp, cal: cal)
+        }
         
         // 1. Optical Exposure Compensation (Lightcraft-grade Optical Exposure & Reinhard Shoulder)
         // If RAW demosaicing already applied native EV, only apply the live delta
         let targetEV = xmp.exposure2012 ?? 0.0
         let baseEV = Double(baseHolder?.baseExposure ?? 0.0)
-        let deltaEV = targetEV - baseEV
+        let deltaEV = (targetEV - baseEV) * cal.exposure
         if abs(deltaEV) > 0.005 {
             let whites = Double(xmp.whites2012 ?? 0)
             current = OpticalExposureKernel.apply(image: current, ev: Float(deltaEV), whites: Float(whites))
@@ -83,7 +108,7 @@ public final class AdobeColorPipeline: Sendable {
         let dehaze = Double(xmp.dehaze ?? 0)
         let contrastVal = Double(xmp.contrast2012 ?? 0)
         if contrastVal != 0 {
-            let contrastFactor = max(0.55, min(1.75, 1.0 + (contrastVal / 100.0 * 0.42)))
+            let contrastFactor = max(0.55, min(1.75, 1.0 + (contrastVal / 100.0 * 0.42) * cal.contrast))
             let pivot = AutoToneService.estimateContrastPivot(from: baseHolder)
             current = AdaptiveContrastKernel.apply(
                 image: current,
@@ -109,7 +134,7 @@ public final class AdobeColorPipeline: Sendable {
         
         if !isBW {
             let vib = Double(xmp.vibrance ?? 0)
-            let totalVib = (vib / 100.0 * 0.80) * hlDesatScale
+            let totalVib = (vib / 100.0 * 0.80) * hlDesatScale * cal.saturation
             if abs(totalVib) > 0.01 {
                 current = current.applyingFilter("CIVibrance", parameters: [
                     "inputAmount": totalVib
@@ -118,7 +143,7 @@ public final class AdobeColorPipeline: Sendable {
             
             // Saturation (-100 = 0.0 / Mono, 0 = 1.0 / Neutral, +100 = 2.0 / Vivid)
             let sat = Double(xmp.saturation ?? 0)
-            let rawSat = 1.0 + ((sat / 100.0 * 0.40) * hlDesatScale)
+            let rawSat = 1.0 + ((sat / 100.0 * 0.40) * hlDesatScale * cal.saturation)
             let saturationFactor = max(0.0, min(2.0, rawSat))
             if abs(saturationFactor - 1.0) > 0.005 {
                 current = current.applyingFilter("CIColorControls", parameters: [
@@ -142,7 +167,7 @@ public final class AdobeColorPipeline: Sendable {
         if sh != 0 {
             current = LocalShadowRecoveryKernel.apply(
                 image: current,
-                shadowFactor: Float(shFactor),
+                shadowFactor: Float(shFactor * cal.shadows),
                 blacksFactor: Float(bFactor)
             )
         }
@@ -293,7 +318,26 @@ public final class AdobeColorPipeline: Sendable {
     }
 
     /// Fast Metal CIRAWFilter pipeline matching darkroom (shutter-lab) 1:1 bit-for-bit
-    public func processDarkroom(image: CIImage, xmp: XMPMetadata) -> CIImage {
+    /// Develop-strength calibration. The kernels were tuned on CIRAWFilter's
+    /// pre-lifted, display-referred base, so on the scene-linear DCP base
+    /// their exposure and shadow responses are far too weak and the
+    /// saturation response slightly too strong. Fitted 2026-11-30 against
+    /// Lightroom renders of three Big Bend DNGs (DSC01982 / DJI_0853 /
+    /// DSC02147, full-pipeline MAE vs Lightroom ~32 -> ~9-14): DCP bases use
+    /// `dcpBase`, everything else keeps the original strengths (`identity`).
+    public struct DevelopCalibration {
+        let exposure: Double, shadows: Double, saturation: Double, highlights: Double, contrast: Double
+        public static let identity = DevelopCalibration(exposure: 1, shadows: 1, saturation: 1, highlights: 1, contrast: 1)
+        public static let dcpBase = DevelopCalibration(exposure: 4.2, shadows: 1.6, saturation: 0.7, highlights: 1, contrast: 1)
+        /// CIRAW bases under-respond to the exposure and shadows sliders by
+        /// roughly 15-25% versus ACR and slightly over-respond to vibrance /
+        /// saturation (fitted 2026-12-01 on the DJI + Sony test frames:
+        /// exposure gain took DJI MAE 9.12 -> 8.01, shadows + vibrance took
+        /// DSC01982 7.34 -> 6.76). Zero edits stay zero under any gain.
+        public static let cirrawBase = DevelopCalibration(exposure: 1.2, shadows: 1.2, saturation: 0.85, highlights: 1, contrast: 1)
+    }
+
+    public func processDarkroom(image: CIImage, xmp: XMPMetadata, cal: DevelopCalibration = .identity) -> CIImage {
         var current = image
         
         let hl = Double(xmp.highlights2012 ?? 0)
@@ -302,14 +346,14 @@ public final class AdobeColorPipeline: Sendable {
         let blacks = Double(xmp.blacks2012 ?? 0)
         
         // 1. Optical Exposure Compensation (Reinhard highlight shoulder prevents positive EV from clipping highlights)
-        let ev = Float(xmp.exposure2012 ?? 0.0)
+        let ev = Float((xmp.exposure2012 ?? 0.0) * cal.exposure)
         if abs(ev) > 0.001 {
             current = OpticalExposureKernel.apply(image: current, ev: ev, whites: Float(whites))
         }
         
         // 2. Highlights & Shadows
         if hl != 0 {
-            let highlightAmount = max(0.6, 1.0 + (hl / 100.0 * 0.35))
+            let highlightAmount = max(0.6, 1.0 + (hl / 100.0 * 0.35 * cal.highlights))
             current = current.applyingFilter("CIHighlightShadowAdjust", parameters: [
                 "inputHighlightAmount": highlightAmount,
                 "inputShadowAmount": 0.0
@@ -318,7 +362,7 @@ public final class AdobeColorPipeline: Sendable {
         if sh != 0 {
             current = LocalShadowRecoveryKernel.apply(
                 image: current,
-                shadowFactor: Float(sh / 100.0),
+                shadowFactor: Float(sh / 100.0 * cal.shadows),
                 blacksFactor: Float(blacks / 100.0)
             )
         }
@@ -366,7 +410,7 @@ public final class AdobeColorPipeline: Sendable {
         // 4. Saturation & Vibrance
         let sat = Double(xmp.saturation ?? 0)
         let vib = Double(xmp.vibrance ?? 0)
-        let totalSatDelta = (sat / 100.0 * 0.2) + (vib / 100.0 * 0.12)
+        let totalSatDelta = ((sat / 100.0 * 0.2) + (vib / 100.0 * 0.12)) * cal.saturation
         if abs(totalSatDelta) > 0.005 {
             let satFactor = max(0.0, min(1.6, 1.0 + totalSatDelta))
             current = current.applyingFilter("CIColorControls", parameters: [
@@ -985,5 +1029,37 @@ public enum BaselineToneKernel {
         let chroma = Float(tune("LB_BA_CHROMA", 0.8)) ?? 0.8
         let bright = Float(tune("LB_BA_BRIGHT", 0.88)) ?? 0.88
         return kernel.apply(extent: image.extent, arguments: [image, lift, chroma, bright]) ?? image
+    }
+}
+
+/// Ratio-preserving shadow lift for CIRAWFilter-rendered LinearRaw DNGs.
+/// The gain curve is the value-percentile ratio between the DxO LinearRaw
+/// render and the same shot's Bayer DNG render (DJI_0853, 2026-11-30):
+/// 2.2x at p1 tapering to ~1.04x at p97 — CIRAWFilter's linear path loses
+/// the bottom of the tone scale, not a uniform exposure step. The gain is
+/// driven by the pixel's max channel so hue and saturation ratios survive.
+private enum LinearDNGShadowCompKernel {
+    private static let kernel = CIColorKernel(source: """
+        kernel vec4 linearDNGShadowComp(__sample s, float strength) {
+            vec3 c = max(s.rgb, vec3(0.0));
+            float v = max(c.r, max(c.g, c.b));
+            float g;
+            if (v < 0.020) { g = mix(2.40, 2.20, v / 0.020); }
+            else if (v < 0.071) { g = mix(2.20, 1.44, (v - 0.020) / 0.051); }
+            else if (v < 0.125) { g = mix(1.44, 1.28, (v - 0.071) / 0.054); }
+            else if (v < 0.298) { g = mix(1.28, 1.21, (v - 0.125) / 0.173); }
+            else if (v < 0.545) { g = mix(1.21, 1.13, (v - 0.298) / 0.247); }
+            else if (v < 0.761) { g = mix(1.13, 1.10, (v - 0.545) / 0.216); }
+            else if (v < 0.851) { g = mix(1.10, 1.05, (v - 0.761) / 0.090); }
+            else if (v < 0.902) { g = mix(1.05, 1.04, (v - 0.851) / 0.051); }
+            else { g = mix(1.04, 1.00, clamp((v - 0.902) / 0.098, 0.0, 1.0)); }
+            float gain = 1.0 + strength * (g - 1.0);
+            return vec4(c * gain, s.a);
+        }
+        """)
+
+    static func apply(image: CIImage, strength: Float) -> CIImage {
+        guard let kernel, !image.extent.isInfinite, strength > 0.001 else { return image }
+        return kernel.apply(extent: image.extent, arguments: [image, strength]) ?? image
     }
 }

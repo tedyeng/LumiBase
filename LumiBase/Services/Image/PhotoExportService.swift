@@ -74,6 +74,10 @@ public final class PhotoExportService: @unchecked Sendable {
         var exportBaseHolder: BaseImageHolder? = nil
         if asset.isRaw {
             if let rawFilter = CIRAWFilter(imageURL: asset.fileURL) {
+                // Adobe WB calibration for DNGs (see RAWImageLoader): travels
+                // with the export holder; the develop stage applies it.
+                let wbCalibration = asset.fileURL.pathExtension.lowercased() == "dng"
+                    ? DNGDCPColorService.adobeWBCalibration(url: asset.fileURL, cirawTemperature: rawFilter.neutralTemperature) : nil
                 let defaultTemp = rawFilter.neutralTemperature
                 let defaultTint = rawFilter.neutralTint
                 
@@ -103,10 +107,11 @@ public final class PhotoExportService: @unchecked Sendable {
                             fullExtent: out.extent,
                             displayExtent: out.extent,
                             interactiveExtent: out.extent,
-                            baseTemperature: decodedTemp,
-                            baseTint: decodedTint,
+                            baseTemperature: wbCalibration?.temperature ?? decodedTemp,
+                            baseTint: wbCalibration?.tint ?? decodedTint,
                             baseExposure: 0.0,
-                            isRaw: true
+                            isRaw: true,
+                            wbCorrection: wbCalibration?.correction
                         )
                     }
                 } else {
@@ -147,10 +152,11 @@ public final class PhotoExportService: @unchecked Sendable {
                             fullExtent: out.extent,
                             displayExtent: out.extent,
                             interactiveExtent: out.extent,
-                            baseTemperature: decodedTemp,
-                            baseTint: decodedTint,
+                            baseTemperature: wbCalibration?.temperature ?? decodedTemp,
+                            baseTint: wbCalibration?.tint ?? decodedTint,
                             baseExposure: ev,
-                            isRaw: true
+                            isRaw: true,
+                            wbCorrection: wbCalibration?.correction
                         )
                     }
                 }
@@ -199,10 +205,15 @@ public final class PhotoExportService: @unchecked Sendable {
             } else {
                 nativeImage = NativeHighlightsService.shared.image(source: recipe, xmp: asset.xmp, cameraModel: asset.cameraMetadata.model, isFullRes: true, neutralDomain: .nativeRAWExport)
             }
-            guard let native = nativeImage else {
+            if let native = nativeImage {
+                processedCI = native
+            } else if NativeHighlightsService.shared.gateDeclined(source: recipe, xmp: asset.xmp, isFullRes: true) {
+                // Clipping gate: nothing in the frame is actually clipped, so
+                // the native path declined; export via the normal pipeline.
+                processedCI = AdobeColorPipeline.shared.process(image: sourceCI, cameraModel: asset.cameraMetadata.model, xmp: asset.xmp, baseHolder: exportBaseHolder)
+            } else {
                 throw ExportError.failedToRenderImage("Highlights require a current source and off-main render; preparation was cancelled or failed")
             }
-            processedCI = native
         } else {
             processedCI = AdobeColorPipeline.shared.process(image: sourceCI, cameraModel: asset.cameraMetadata.model, xmp: asset.xmp, baseHolder: exportBaseHolder)
         }

@@ -40,6 +40,7 @@
 		A10000012C0000010000001E /* BottomControlsBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000022C0000010000001E /* BottomControlsBarView.swift */; };
 		A10000012C0000010000001F /* DCPProfileManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000022C0000010000001F /* DCPProfileManager.swift */; };
 		A10000012C00000100000027 /* DCPProfileParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000022C00000100000027 /* DCPProfileParser.swift */; };
+		A10000012C00000100000098 /* DNGDCPColorService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000022C00000100000098 /* DNGDCPColorService.swift */; };
 		A10000012C00000100000020 /* AdobeColorPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000022C00000100000020 /* AdobeColorPipeline.swift */; };
 		A10000012C00000100000021 /* PhotoExportService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000022C00000100000021 /* PhotoExportService.swift */; };
 		A10000012C0000010000004B /* PanoramaService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000022C0000010000004B /* PanoramaService.swift */; };
@@ -107,6 +108,7 @@
 		A10000022C0000010000001E /* BottomControlsBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BottomControlsBarView.swift; sourceTree = "<group>"; };
 		A10000022C0000010000001F /* DCPProfileManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DCPProfileManager.swift; sourceTree = "<group>"; };
 		A10000022C00000100000027 /* DCPProfileParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DCPProfileParser.swift; sourceTree = "<group>"; };
+		A10000022C00000100000098 /* DNGDCPColorService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DNGDCPColorService.swift; sourceTree = "<group>"; };
 		A10000022C00000100000020 /* AdobeColorPipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdobeColorPipeline.swift; sourceTree = "<group>"; };
 		A10000022C00000100000021 /* PhotoExportService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoExportService.swift; sourceTree = "<group>"; };
 		A10000022C0000010000004B /* PanoramaService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanoramaService.swift; sourceTree = "<group>"; };
@@ -230,6 +232,7 @@
 				A10000022C0000010000000A /* HistogramCalculator.swift */,
 				A10000022C0000010000001F /* DCPProfileManager.swift */,
 				A10000022C00000100000027 /* DCPProfileParser.swift */,
+				A10000022C00000100000098 /* DNGDCPColorService.swift */,
 				A10000022C00000100000020 /* AdobeColorPipeline.swift */,
 				A10000022C00000100000021 /* PhotoExportService.swift */,
 				A10000022C0000010000004B /* PanoramaService.swift */,
@@ -453,6 +456,7 @@
 				A10000012C0000010000001E /* BottomControlsBarView.swift in Sources */,
 				A10000012C0000010000001F /* DCPProfileManager.swift in Sources */,
 				A10000012C00000100000027 /* DCPProfileParser.swift in Sources */,
+				A10000012C00000100000098 /* DNGDCPColorService.swift in Sources */,
 				A10000012C00000100000020 /* AdobeColorPipeline.swift in Sources */,
 				A10000012C00000100000021 /* PhotoExportService.swift in Sources */,
 				A10000012C0000010000004B /* PanoramaService.swift in Sources */,
@@ -573,7 +577,7 @@
 				CODE_SIGN_ENTITLEMENTS = LumiBase/Resources/LumiBase.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1.15.7;
+				CURRENT_PROJECT_VERSION = 1.15.13;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -583,7 +587,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.15.7;
+				MARKETING_VERSION = 1.15.13;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lumibase.LumiBase;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -599,7 +603,7 @@
 				CODE_SIGN_ENTITLEMENTS = LumiBase/Resources/LumiBase.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1.15.7;
+				CURRENT_PROJECT_VERSION = 1.15.13;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -609,7 +613,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.15.7;
+				MARKETING_VERSION = 1.15.13;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lumibase.LumiBase;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

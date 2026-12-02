@@ -86,6 +86,13 @@ final class NativeHighlightsService: @unchecked Sendable {
     // Never cache reduced/quantized endpoint pixels.
     private var endpoints: [(EndpointKey, BaseImageHolder)] = []
     private var cachedFields: [(FieldKey, LightcraftHighlightsKernel.Field, BaseImageHolder)] = []
+    /// Clipping-gate decisions per field key: true = the EV0 endpoint holds
+    /// enough genuinely clipped highlights to warrant the native path.
+    private var gateCache: [(FieldKey, Bool)] = []
+    /// At-rail luminance fraction (linear EV0 endpoint) at or above which the
+    /// native reconstruction is warranted. Unclipped frames measure 0.0%;
+    /// a frame with blown windows measured 2.7% (2026-12-01).
+    private static let clipGateThreshold = 0.005
     let renderContext = CIContext(options: [.useSoftwareRenderer: false, .workingFormat: CIFormat.RGBAh,
         .workingColorSpace: CGColorSpace(name: CGColorSpace.linearSRGB)!])
 
@@ -98,12 +105,42 @@ final class NativeHighlightsService: @unchecked Sendable {
     static func applies(holder: BaseImageHolder, xmp: XMPMetadata?) -> Bool {
         isAdvancedEnabled(for: xmp) && holder.isRaw && holder.supportsNativeInspection && holder.highlightsSource != nil && (xmp?.highlights2012 ?? 0) < 0
     }
+
+    /// True when image() declined this source/WB because the clipping gate
+    /// found nothing to reconstruct. Callers that receive nil from image()
+    /// use this to fall back to the normal pipeline instead of failing.
+    func gateDeclined(source: HighlightsSourceRecipe, xmp: XMPMetadata, isFullRes: Bool) -> Bool {
+        let fieldKey = FieldKey(source: source, wb: RAWDecodeSettings(xmp), isFullRes: isFullRes)
+        stateLock.lock(); defer { stateLock.unlock() }
+        return gateCache.first(where: { $0.0 == fieldKey })?.1 == false
+    }
+
+    /// Fraction of pixels whose linear luminance sits at the white rail
+    /// (>= 0.99) in a CIImage, measured on a 256px proxy render.
+    private static func clippedFraction(of image: CIImage, context: CIContext) -> Double {
+        let maxDim = max(image.extent.width, image.extent.height)
+        guard maxDim > 0 else { return 0 }
+        let scale = 256.0 / maxDim
+        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let w = Int(small.extent.width), h = Int(small.extent.height)
+        guard w > 0, h > 0 else { return 0 }
+        var px = [Float](repeating: 0, count: w * h * 4)
+        context.render(small, toBitmap: &px, rowBytes: w * 16, bounds: small.extent,
+                       format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.linearSRGB))
+        var rail = 0
+        for i in stride(from: 0, to: px.count, by: 4) {
+            let y = 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]
+            if y >= 0.99 { rail += 1 }
+        }
+        return Double(rail) / Double(w * h)
+    }
     func clear() {
         stateLock.lock()
         generation &+= 1
         entry = nil
         endpoints.removeAll()
         cachedFields.removeAll()
+        gateCache.removeAll()
         stateLock.unlock()
     }
     var statistics: Statistics {
@@ -144,7 +181,20 @@ final class NativeHighlightsService: @unchecked Sendable {
                 return Entry(key: key, field: existingField.1, baseHolder: existingField.2, cameraModel: cameraModel)
             }
             // Reconstruct unclipped linear highlights by blending baseline EV0 and underexposed RAW EV-2.
-            guard let baselineHolder = endpoint(source: source, xmp: xmp, rawExposure: 0, metadataExposure: 0, isFullRes: isFullRes, generation: ticket),
+            guard let baselineHolder = endpoint(source: source, xmp: xmp, rawExposure: 0, metadataExposure: 0, isFullRes: isFullRes, generation: ticket) else { return nil }
+            // Clipping gate: this path re-bases the whole frame on endpoints
+            // whose CIRAW settings render shadows far darker than the normal
+            // base, so it must only run when there is something to rescue.
+            // With essentially nothing at the white rail, decline (callers
+            // check gateDeclined and fall back to the normal pipeline).
+            let warranted = Self.clippedFraction(of: baselineHolder.full, context: renderContext) >= Self.clipGateThreshold
+            stateLock.lock()
+            if ticket == generation {
+                gateCache.removeAll { $0.0 == fieldKey }
+                gateCache.append((fieldKey, warranted))
+            }
+            stateLock.unlock()
+            guard warranted,
                   let targetHolder = endpoint(source: source, xmp: xmp, rawExposure: -2, metadataExposure: 0, isFullRes: isFullRes, generation: ticket),
                   baselineHolder.fullExtent.width * baselineHolder.fullExtent.height <= 128_000_000,
                   isCurrent(), !Task.isCancelled else { return nil }
@@ -194,6 +244,10 @@ final class NativeHighlightsService: @unchecked Sendable {
         endpointDecodes += 1
         stateLock.unlock()
         guard let raw = CIRAWFilter(imageURL: source.url) else { return nil }
+        // Adobe WB calibration for DNGs (see RAWImageLoader): travels with
+        // the endpoint holder; the develop stage applies the correction.
+        let wbCalibration = source.url.pathExtension.lowercased() == "dng"
+            ? DNGDCPColorService.adobeWBCalibration(url: source.url, cirawTemperature: raw.neutralTemperature) : nil
         let defaultTemp = raw.neutralTemperature
         let defaultTint = raw.neutralTint
         let temperature = xmp.temperature.flatMap { $0 > 0 ? Float($0) : nil } ?? defaultTemp
@@ -212,7 +266,11 @@ final class NativeHighlightsService: @unchecked Sendable {
         guard let out = raw.outputImage else { return nil }
         let holder = BaseImageHolder(full: out, display: out, interactive: out,
             fullExtent: out.extent, displayExtent: out.extent, interactiveExtent: out.extent,
-            baseTemperature: temperature, baseTint: tint, baseExposure: metadataExposure, isRaw: true)
+            baseTemperature: wbCalibration?.temperature ?? temperature,
+            baseTint: wbCalibration?.tint ?? tint, baseExposure: metadataExposure, isRaw: true,
+            linearDNGShadowComp: source.url.pathExtension.lowercased() == "dng"
+                ? DNGDCPColorService.linearDNGShadowCompensation(url: source.url) : 0,
+            wbCorrection: wbCalibration?.correction)
         guard !Task.isCancelled, source.isCurrent else { return nil }
         stateLock.lock(); defer { stateLock.unlock() }
         guard ticket == generation else { return nil }
